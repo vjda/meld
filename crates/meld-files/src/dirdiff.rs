@@ -475,6 +475,21 @@ impl FolderOptions {
     pub fn is_excluded(&self, key: &[String]) -> bool {
         !key.is_empty() && self.excluded.iter().any(|e| e.as_slice() == key)
     }
+
+    /// The stored exclusions in the form a [`Walk`] matches them: every
+    /// key once, in stored order, and no empty key
+    ///
+    /// A key stored twice would otherwise be matched by one row and
+    /// still be reported stale, because each row removes one copy only
+    fn normalized_excluded(excluded: &[Vec<String>]) -> Vec<Vec<String>> {
+        let mut seen: HashSet<&[String]> = HashSet::new();
+        excluded
+            .iter()
+            .filter(|key| !key.is_empty())
+            .filter(|key| seen.insert(key.as_slice()))
+            .cloned()
+            .collect()
+    }
 }
 
 /// One pane's details for a row
@@ -1155,7 +1170,11 @@ impl FolderComparison {
     /// The iterator owns a clone of the comparison, so it can be moved
     /// to another thread.
     pub fn walk(&self, roots: &[PathBuf]) -> Walk {
-        let comparison = self.clone();
+        // Normalising once at the start keeps every stale and pending list
+        // free of empty and repeated keys, so a key stored twice is matched
+        // and reported at most once
+        let mut comparison = self.clone();
+        comparison.options.excluded = FolderOptions::normalized_excluded(&self.options.excluded);
         let excluded = &comparison.options.excluded;
         let pending: Vec<Vec<String>> = excluded
             .iter()
@@ -2577,6 +2596,26 @@ mod tests {
         let items: Vec<WalkItem> = walk.by_ref().collect();
         assert_eq!(items.len(), 7);
         assert!(walk.stale_exclusions().is_empty());
+    }
+
+    #[test]
+    fn duplicate_exclusion_keys_do_not_report_false_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        for root in [&a, &b] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("keep.txt"), b"x").unwrap();
+        }
+        let roots = vec![a, b];
+        let cmp = excluded_comparison(&[&["keep.txt"], &["keep.txt"]], StatusFilters::default());
+        let mut walk = cmp.walk(&roots);
+        let _items: Vec<WalkItem> = walk.by_ref().collect();
+        assert!(
+            walk.stale_exclusions().is_empty(),
+            "a stored key that still names a row is never stale, even stored twice: {:?}",
+            walk.stale_exclusions()
+        );
     }
 
     #[test]
