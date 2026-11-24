@@ -65,6 +65,8 @@ pub enum Command {
     Delete,
     Commit,
     SwapPanes,
+    /// Excludes the selected folder rows from this comparison only (S1).
+    ExcludeFromComparison,
 }
 
 /// Maps a key press to a command. Only key presses no widget consumed reach
@@ -308,6 +310,54 @@ pub fn shortcuts() -> Vec<ShortcutGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exclude_command_is_one_editable_action_without_a_default() {
+        let action = ACTIONS
+            .iter()
+            .find(|action| action.id == "exclude-from-comparison")
+            .expect("the actions table lists the exclusion command (S1)");
+        assert_eq!(
+            (action.label)(),
+            trc!("shortcut window", "Exclude from this comparison")
+        );
+        assert!(
+            action.defaults().is_empty(),
+            "the exclusion command has no default binding (S1)"
+        );
+
+        let bindings = Bindings::default();
+        assert!(
+            bindings.labels("exclude-from-comparison").is_none(),
+            "no keys are shown before one is chosen (S1)"
+        );
+        assert_eq!(
+            bindings.tip("Exclude from this comparison", "exclude-from-comparison"),
+            "Exclude from this comparison"
+        );
+        let chord = Alternative::Custom(Chord::parse("Primary+Shift+H").unwrap());
+        assert!(
+            bindings
+                .edited("exclude-from-comparison", Some(vec![chord.clone()]))
+                .is_ok(),
+            "the shortcuts editor can bind the command (S1)"
+        );
+        assert!(
+            matches!(
+                bindings.edited(
+                    "exclude-from-comparison",
+                    Some(vec![Alternative::Custom(
+                        Chord::parse("Primary+S").unwrap()
+                    )])
+                ),
+                Err(BindingError::Conflict {
+                    action: "save",
+                    context: Context::File
+                })
+            ),
+            "the command is validated in file comparisons too (S1)"
+        );
+    }
 
     #[test]
     fn mac_shortcut_regression_preserves_global_shortcuts_and_return() {

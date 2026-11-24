@@ -40,6 +40,53 @@ pub fn restore(excluded: &mut Vec<Vec<String>>, key: &[String]) {
     excluded.retain(|stored| stored.as_slice() != key);
 }
 
+/// The keys a batch stores for the selected `keys`, in selection order
+///
+/// The root row has no key part to store, so its key is dropped (S3). A
+/// key below another selected key is dropped too, because the stored
+/// folder already hides it (S4). The result never repeats a key, so its
+/// length is the number the entry shows (S1).
+pub fn top_level(keys: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut stored: Vec<Vec<String>> = Vec::new();
+    for key in keys.iter().filter(|key| !key.is_empty()) {
+        if stored
+            .iter()
+            .any(|kept| above(kept, key) || kept.as_slice() == key.as_slice())
+        {
+            continue;
+        }
+        stored.retain(|kept| !above(key, kept));
+        stored.push(key.to_vec());
+    }
+    stored
+}
+
+/// Whether `excluded` hides `key`: the key itself or a folder above it
+pub fn hides(excluded: &[Vec<String>], key: &[String]) -> bool {
+    excluded
+        .iter()
+        .any(|stored| stored.as_slice() == key || above(stored, key))
+}
+
+/// The position of the nearest key `excluded` does not hide (S5)
+///
+/// For the row at `cursor` of `keys`, the first later key wins; when no
+/// later key is left, the last earlier key wins.
+pub fn nearest_visible(
+    keys: &[Vec<String>],
+    excluded: &[Vec<String>],
+    cursor: Option<usize>,
+) -> Option<usize> {
+    let after = cursor.map_or(0, |index| index + 1);
+    let forward = (after..keys.len()).find(|&index| !hides(excluded, &keys[index]));
+    let before = cursor.unwrap_or(keys.len()).min(keys.len());
+    forward.or_else(|| {
+        (0..before)
+            .rev()
+            .find(|&index| !hides(excluded, &keys[index]))
+    })
+}
+
 /// Whether `key` is a proper ancestor of `other`
 fn above(key: &[String], other: &[String]) -> bool {
     key.len() < other.len() && other[..key.len()] == *key
@@ -115,6 +162,83 @@ mod tests {
         let mut excluded = vec![key(&["noise.log"]), key(&["noise.log"])];
         absorb(&mut excluded, &key(&["noise.log"]));
         assert_eq!(excluded, [key(&["noise.log"])]);
+    }
+
+    #[test]
+    fn top_level_counts_only_the_stored_keys() {
+        let keys = [key(&["skip", "deep"]), key(&["skip"]), key(&["noise.log"])];
+        assert_eq!(
+            top_level(&keys),
+            [key(&["skip"]), key(&["noise.log"])],
+            "N counts the keys the action stores (S1, S4)"
+        );
+    }
+
+    #[test]
+    fn top_level_drops_the_root_key() {
+        let keys = [Vec::new(), key(&["noise.log"])];
+        assert_eq!(
+            top_level(&keys),
+            [key(&["noise.log"])],
+            "the root is never excluded (S3)"
+        );
+        assert!(
+            top_level(&[Vec::new()]).is_empty(),
+            "only the root leaves no key to store (S3)"
+        );
+    }
+
+    #[test]
+    fn top_level_keeps_a_folder_over_its_selected_children() {
+        let keys = [
+            key(&["skip"]),
+            key(&["skip", "deep"]),
+            key(&["skip", "deeper"]),
+        ];
+        assert_eq!(
+            top_level(&keys),
+            [key(&["skip"])],
+            "a folder and its selected children store the folder (S4)"
+        );
+    }
+
+    #[test]
+    fn hides_covers_a_stored_key_and_its_children() {
+        let excluded = vec![key(&["skip"])];
+        assert!(hides(&excluded, &key(&["skip"])));
+        assert!(hides(&excluded, &key(&["skip", "deep"])));
+        assert!(!hides(&excluded, &key(&["noise.log"])));
+        assert!(!hides(&excluded, &key(&["skip2"])));
+        assert!(!hides(&[], &key(&["skip"])));
+    }
+
+    #[test]
+    fn nearest_visible_skips_hidden_rows_then_falls_back() {
+        let keys = [
+            key(&["a"]),
+            key(&["skip"]),
+            key(&["skip", "deep"]),
+            key(&["b"]),
+        ];
+        let hidden = vec![key(&["skip"])];
+        assert_eq!(
+            nearest_visible(&keys, &hidden, Some(0)),
+            Some(3),
+            "the next visible row (S5)"
+        );
+        assert_eq!(
+            nearest_visible(&keys, &hidden, Some(1)),
+            Some(3),
+            "a hidden row is skipped (S5)"
+        );
+
+        let keys = [key(&["a"]), key(&["skip"]), key(&["skip", "deep"])];
+        assert_eq!(
+            nearest_visible(&keys, &hidden, Some(1)),
+            Some(0),
+            "the previous visible row when none follows (S5)"
+        );
+        assert_eq!(nearest_visible(&keys, &hidden, None), Some(0));
     }
 
     #[test]

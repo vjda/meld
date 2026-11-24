@@ -199,6 +199,8 @@ pub enum Message {
     CompareSubfolders,
     Mark,
     CompareMarked,
+    /// Exclude the selected rows from this comparison (S1).
+    Exclude,
     Copy(isize),
     Delete,
     CollapseRecursive,
@@ -321,6 +323,8 @@ pub struct DirDiff {
     text_size: f32,
     last_click: Option<(usize, NodeId, Instant)>,
     marked: Option<(NodeId, usize)>,
+    /// A mark to restore by key when the next root scan finishes (S5).
+    pending_mark: Option<(Vec<String>, usize)>,
     restore: Option<Restore>,
     last_folder: Option<PathBuf>,
     search: Option<TreeSearch>,
@@ -433,6 +437,7 @@ impl DirDiff {
             text_size: 13.0,
             last_click: None,
             marked: None,
+            pending_mark: None,
             restore: None,
             last_folder: None,
             search: None,
@@ -636,29 +641,77 @@ impl DirDiff {
     // --- Exclusions -------------------------------------------------------
 
     /// Hides the rows of `keys` in every pane and rescans once (S2, S4, S5).
-    #[allow(dead_code)] // wired by T3
     fn exclude_rows(&mut self, keys: &[Vec<String>], settings: &Settings) -> Task<Message> {
         for key in keys {
             exclusions::absorb(&mut self.exclusions, key);
         }
         self.rebuild_comparison(settings);
-        self.start_scan(true)
+        self.rescan_keeping_mark()
     }
 
     /// Restores `keys`, then rescans once (S5).
-    #[allow(dead_code)] // wired by T3
+    #[allow(dead_code)] // wired by T4
     fn restore_rows(&mut self, keys: &[Vec<String>], settings: &Settings) -> Task<Message> {
         for key in keys {
             exclusions::restore(&mut self.exclusions, key);
         }
         self.rebuild_comparison(settings);
-        self.start_scan(true)
+        self.rescan_keeping_mark()
+    }
+
+    /// Rescans once and restores the mark by key when the root scan
+    /// finishes, so a mark on a row that stays visible survives (S5).
+    fn rescan_keeping_mark(&mut self) -> Task<Message> {
+        // The key must be read before the rescan replaces the tree.
+        let mark = self.marked.map(|(id, pane)| (self.tree.key(id), pane));
+        let task = self.start_scan(true);
+        self.pending_mark = mark;
+        task
     }
 
     /// Drops the tab's exclusions: the folders it compared changed (S10).
     fn clear_exclusions(&mut self) {
         self.exclusions.clear();
         self.stale_exclusions.clear();
+    }
+
+    /// The keys the action stores for the selected rows (S1, S3, S4).
+    fn exclusion_keys(&self) -> Vec<Vec<String>> {
+        let keys: Vec<Vec<String>> = self
+            .selected()
+            .into_iter()
+            .map(|id| self.tree.key(id))
+            .collect();
+        exclusions::top_level(&keys)
+    }
+
+    /// Excludes the selected rows, moves the cursor off them and rescans
+    /// once (S1, S3, S5).
+    fn exclude_selection(&mut self, settings: &Settings) -> Task<Message> {
+        let keys = self.exclusion_keys();
+        if keys.is_empty() {
+            return Task::none();
+        }
+        let mut hidden = self.exclusions.clone();
+        for key in &keys {
+            exclusions::absorb(&mut hidden, key);
+        }
+        let visible_keys: Vec<Vec<String>> = self
+            .visible_ids
+            .iter()
+            .map(|&id| self.tree.key(id))
+            .collect();
+        let cursor = self.sel.cursor_index(&self.visible_ids);
+        if let Some(index) = exclusions::nearest_visible(&visible_keys, &hidden, cursor) {
+            // The rescan restores this row's key (S5).
+            self.sel.set(self.visible_ids[index]);
+        }
+        if let Some((id, _)) = self.marked
+            && exclusions::hides(&hidden, &self.tree.key(id))
+        {
+            self.marked = None;
+        }
+        self.exclude_rows(&keys, settings)
     }
 
     // --- Scanning ---------------------------------------------------------
@@ -685,6 +738,7 @@ impl DirDiff {
         self.issues = ScanIssues::default();
         self.ops.clear();
         self.marked = None;
+        self.pending_mark = None;
         self.stale_exclusions.clear();
         self.model_gen += 1;
         let pane = self.sel.pane.min(self.panes() - 1);
@@ -829,6 +883,15 @@ impl DirDiff {
                 self.tree.expand_to(id);
                 self.sel.set(id);
             }
+        }
+        if let Some((key, pane)) = self.pending_mark.take()
+            && let Some(id) = self
+                .tree
+                .all_rows()
+                .into_iter()
+                .find(|&id| self.tree.key(id) == key)
+        {
+            self.marked = Some((id, pane));
         }
         if self.sel.cursor.is_none()
             && let Some(root) = self.tree.root()
@@ -1576,6 +1639,10 @@ impl DirDiff {
                     events.push(Event::Open(comparison));
                 }
             }
+            Message::Exclude => {
+                self.popup = None;
+                return self.exclude_selection(&shared.settings);
+            }
             Message::Copy(direction) => {
                 self.popup = None;
                 return self.queue_copy(direction);
@@ -1841,6 +1908,7 @@ impl DirDiff {
             Command::SwapPanes => self.update(Message::Swap, shared, events),
             Command::Refresh => self.update(Message::Refresh, shared, events),
             Command::Filter => self.update(Message::ToggleFilterMenu, shared, events),
+            Command::ExcludeFromComparison => self.update(Message::Exclude, shared, events),
             Command::Find => self.start_search(String::new()),
             Command::NextPane => {
                 self.change_focus_pane(1);
@@ -2033,6 +2101,16 @@ impl DirDiff {
                 has_selection.then_some(Message::CopyPaths),
             ),
         ];
+        if !full {
+            // S1: the context menu is the only entry point.
+            let count = self.exclusion_keys().len();
+            items.push(menu::Item::Separator);
+            items.push(item(
+                &tr!("Exclude from this comparison ({count})", count = count),
+                Some("exclude-from-comparison"),
+                (count > 0).then_some(Message::Exclude),
+            ));
+        }
         if !full && self.selected_subfolder().is_some() {
             items.insert(
                 1,
@@ -3054,6 +3132,7 @@ mod tests {
             text_size: 13.0,
             last_click: None,
             marked: None,
+            pending_mark: None,
             restore: None,
             last_folder: None,
             search: None,
@@ -3483,6 +3562,376 @@ mod tests {
 
     fn exclusion_key(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A tab whose root row holds the rows named by `names`, and one
+    /// child row under the folder given by `child` (S1, S5 fixtures).
+    fn exclusion_tab(dir: &Path, names: &[&str], child: Option<(&str, &str)>) -> DirDiff {
+        use meld_files::dirdiff::{DirScan, ScanOutcome};
+
+        let left = dir.join("left");
+        let (mut tab, root, _) = folder_fixture(vec![left.clone(), dir.join("right")]);
+        let scan = |children: Vec<Row>| DirScan {
+            roots: Vec::new(),
+            children,
+            errors: Vec::new(),
+            invalid_filenames: Vec::new(),
+            shadowed: Vec::new(),
+            whitespace: Vec::new(),
+            outcome: ScanOutcome::Entries,
+            differences: false,
+        };
+        let rows = names
+            .iter()
+            .map(|name| provisional_row(std::slice::from_ref(&left.join(name))))
+            .collect();
+        tab.tree.apply_scan(root, scan(rows));
+        if let Some((folder, name)) = child {
+            let index = names.iter().position(|n| n == &folder).unwrap();
+            let id = tab.tree.resolve(root, &[index]).unwrap();
+            let path = left.join(folder).join(name);
+            tab.tree
+                .apply_scan(id, scan(vec![provisional_row(std::slice::from_ref(&path))]));
+        }
+        tab.refresh_visible();
+        tab.sel.clear();
+        tab
+    }
+
+    fn row_of(tab: &DirDiff, names: &[&str]) -> NodeId {
+        let key = exclusion_key(names);
+        tab.visible_ids
+            .iter()
+            .copied()
+            .find(|&id| tab.tree.key(id) == key)
+            .expect("the row is visible")
+    }
+
+    /// Runs the tab's pending root scan to its end, as a real scan does
+    /// (S5 restores the mark when the root scan finishes).
+    fn finish_scan(tab: &mut DirDiff) {
+        let items = tab.comparison.walk(&tab.roots).collect();
+        let job = tab
+            .jobs
+            .iter()
+            .find(|job| job.root)
+            .expect("a root scan is running")
+            .id;
+        let mut events = Vec::new();
+        let _ = tab.handle_scan(
+            job,
+            ScanEvent::Items(Arc::new(items), String::new()),
+            &mut events,
+        );
+        let _ = tab.handle_scan(job, ScanEvent::Done { cancelled: false }, &mut events);
+    }
+
+    /// Two pane folders holding `skip`, `keep` and `noise`.
+    fn marked_tab(dir: &Path) -> (DirDiff, Shared) {
+        let roots = vec![dir.join("left"), dir.join("right")];
+        for root in &roots {
+            std::fs::create_dir_all(root.join("skip")).unwrap();
+            std::fs::write(root.join("keep"), "x").unwrap();
+            std::fs::write(root.join("noise"), "x").unwrap();
+        }
+        let mut shared = Shared::for_test();
+        let (mut tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
+        finish_scan(&mut tab);
+        (tab, shared)
+    }
+
+    /// The label and the message of the exclusion context menu item.
+    fn exclude_item(tab: &DirDiff) -> (String, Option<Message>) {
+        let shared = Shared::for_test();
+        tab.action_items(false, &shared.shortcuts)
+            .into_iter()
+            .find_map(|item| match item {
+                menu::Item::Action { label, message, .. }
+                    if label.contains("Exclude from this comparison") =>
+                {
+                    Some((label, message))
+                }
+                _ => None,
+            })
+            .expect("the context menu has the exclusion item")
+    }
+
+    #[test]
+    fn the_exclusion_item_counts_the_stored_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = exclusion_tab(dir.path(), &["skip", "noise.log"], Some(("skip", "deep")));
+        let skip = row_of(&tab, &["skip"]);
+        tab.tree.set_expanded(skip, true);
+        tab.refresh_visible();
+        let visible = tab.visible_ids.clone();
+        let deep = row_of(&tab, &["skip", "deep"]);
+        tab.sel.set(skip);
+        let index = visible.iter().position(|&id| id == deep).unwrap();
+        tab.sel.click(&visible, index, true, false);
+
+        let (label, message) = exclude_item(&tab);
+        assert_eq!(
+            label,
+            tr!("Exclude from this comparison ({count})", count = 1),
+            "a folder and its selected child store one key (S1, S4)"
+        );
+        assert!(
+            matches!(message, Some(Message::Exclude)),
+            "the item runs the action with no confirmation (S1)"
+        );
+    }
+
+    #[test]
+    fn the_exclusion_item_is_disabled_without_a_stored_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = exclusion_tab(dir.path(), &["noise.log"], None);
+        let root = tab.tree.root().unwrap();
+        tab.sel.set(root);
+        let (label, message) = exclude_item(&tab);
+        assert_eq!(
+            label,
+            tr!("Exclude from this comparison ({count})", count = 0),
+            "only the root stores no key (S3)"
+        );
+        assert!(message.is_none(), "only the root disables the item (S3)");
+
+        tab.sel.clear();
+        let (label, message) = exclude_item(&tab);
+        assert_eq!(
+            label,
+            tr!("Exclude from this comparison ({count})", count = 0)
+        );
+        assert!(message.is_none(), "nothing selected disables the item (S3)");
+    }
+
+    #[test]
+    fn the_exclude_command_runs_the_menu_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::for_test();
+
+        let mut tab = exclusion_tab(dir.path(), &["noise.log"], None);
+        tab.sel.set(row_of(&tab, &["noise.log"]));
+        let mut events = Vec::new();
+        let _ = tab.command(Command::ExcludeFromComparison, &mut shared, &mut events);
+        assert_eq!(tab.exclusions, [exclusion_key(&["noise.log"])]);
+        assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
+
+        let mut other = exclusion_tab(dir.path(), &["noise.log"], None);
+        other.sel.set(row_of(&other, &["noise.log"]));
+        let mut events = Vec::new();
+        let _ = other.update(Message::Exclude, &mut shared, &mut events);
+        assert_eq!(
+            other.exclusions, tab.exclusions,
+            "the menu item and the command store the same keys (S1)"
+        );
+        assert_eq!(other.jobs.len(), 1, "one exclusion batch rescans once (S5)");
+    }
+
+    #[test]
+    fn excluding_rows_stores_one_key_per_row_and_rescans_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::for_test();
+        let mut tab = exclusion_tab(dir.path(), &["skip", "noise.log"], Some(("skip", "deep")));
+        let skip = row_of(&tab, &["skip"]);
+        tab.tree.set_expanded(skip, true);
+        tab.refresh_visible();
+        let visible = tab.visible_ids.clone();
+        tab.sel.select_all(&visible);
+        assert_eq!(
+            visible.len(),
+            4,
+            "the fixture shows the root, the folder, its child and the file"
+        );
+
+        let mut events = Vec::new();
+        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+        assert_eq!(
+            tab.exclusions,
+            [exclusion_key(&["skip"]), exclusion_key(&["noise.log"])],
+            "the root leaves and the folder absorbs its child (S3, S4)"
+        );
+        assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
+    }
+
+    #[test]
+    fn the_cursor_moves_to_the_next_visible_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::for_test();
+        let mut tab = exclusion_tab(dir.path(), &["a", "b", "c"], None);
+        tab.sel.set(row_of(&tab, &["b"]));
+
+        let mut events = Vec::new();
+        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+        assert_eq!(
+            tab.restore.as_ref().and_then(|r| r.cursor.clone()),
+            Some(exclusion_key(&["c"])),
+            "the cursor moves to the next visible row (S5)"
+        );
+    }
+
+    #[test]
+    fn the_cursor_moves_to_the_previous_visible_row_when_none_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::for_test();
+        let mut tab = exclusion_tab(dir.path(), &["a", "b", "c"], None);
+        tab.sel.set(row_of(&tab, &["c"]));
+
+        let mut events = Vec::new();
+        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+        assert_eq!(
+            tab.restore.as_ref().and_then(|r| r.cursor.clone()),
+            Some(exclusion_key(&["b"])),
+            "the cursor falls back to the previous visible row (S5)"
+        );
+    }
+
+    #[test]
+    fn excluding_a_marked_row_clears_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::for_test();
+        let mut tab = exclusion_tab(dir.path(), &["skip", "keep"], Some(("skip", "deep")));
+        let skip = row_of(&tab, &["skip"]);
+        tab.tree.set_expanded(skip, true);
+        tab.refresh_visible();
+        tab.marked = Some((row_of(&tab, &["skip", "deep"]), 0));
+        tab.sel.set(skip);
+
+        let mut events = Vec::new();
+        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+        assert!(
+            tab.marked.is_none(),
+            "a mark below an excluded key is cleared (S5)"
+        );
+    }
+
+    #[test]
+    fn excluding_a_row_keeps_the_mark_of_a_visible_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, mut shared) = marked_tab(dir.path());
+        let keep = row_of(&tab, &["keep"]);
+        tab.marked = Some((keep, 1));
+        tab.sel.set(row_of(&tab, &["skip"]));
+
+        let mut events = Vec::new();
+        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+        assert_eq!(
+            tab.pending_mark,
+            Some((exclusion_key(&["keep"]), 1)),
+            "the exclusion captures the surviving mark (S5)"
+        );
+
+        finish_scan(&mut tab);
+        assert_eq!(
+            tab.marked,
+            Some((row_of(&tab, &["keep"]), 1)),
+            "a mark on a row that stays visible survives the rescan (S5)"
+        );
+        assert!(tab.pending_mark.is_none(), "the restore consumes the mark");
+    }
+
+    #[test]
+    fn a_refresh_still_clears_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, mut shared) = marked_tab(dir.path());
+        tab.marked = Some((row_of(&tab, &["keep"]), 0));
+
+        let mut events = Vec::new();
+        let _ = tab.update(Message::Refresh, &mut shared, &mut events);
+        assert!(
+            tab.pending_mark.is_none(),
+            "a refresh restores no mark (S5)"
+        );
+
+        finish_scan(&mut tab);
+        assert!(tab.marked.is_none(), "a refresh clears the mark (S5)");
+    }
+
+    #[test]
+    fn a_mark_whose_key_vanished_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, _) = marked_tab(dir.path());
+        let _ = tab.start_scan(true);
+        tab.pending_mark = Some((exclusion_key(&["gone"]), 0));
+
+        finish_scan(&mut tab);
+        assert!(
+            tab.marked.is_none(),
+            "a mark whose row is gone is dropped (S5)"
+        );
+        assert!(
+            tab.pending_mark.is_none(),
+            "the dropped mark is consumed anyway (S5)"
+        );
+    }
+
+    #[test]
+    fn a_restore_keeps_the_mark_of_a_visible_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, shared) = marked_tab(dir.path());
+        tab.exclusions = vec![exclusion_key(&["skip"])];
+        tab.marked = Some((row_of(&tab, &["keep"]), 0));
+
+        let _ = tab.restore_rows(&[exclusion_key(&["skip"])], &shared.settings);
+        assert_eq!(
+            tab.pending_mark,
+            Some((exclusion_key(&["keep"]), 0)),
+            "a restore captures the surviving mark (S5)"
+        );
+
+        finish_scan(&mut tab);
+        assert_eq!(
+            tab.marked,
+            Some((row_of(&tab, &["keep"]), 0)),
+            "a mark on a row that stays visible survives the restore (S5)"
+        );
+    }
+
+    #[test]
+    fn the_tab_menu_keeps_its_previous_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = exclusion_tab(dir.path(), &["noise.log"], None);
+        let shared = Shared::for_test();
+        tab.sel.set(row_of(&tab, &["noise.log"]));
+
+        assert!(
+            tab.action_items(false, &shared.shortcuts)
+                .iter()
+                .any(|item| matches!(
+                    item,
+                    menu::Item::Action { label, message: Some(_), .. }
+                        if label == &tr!("Compare Selected Files")
+                )),
+            "the context menu keeps the items it had"
+        );
+        assert!(
+            !tab.menu_items(&shared).iter().any(|item| matches!(
+                item,
+                menu::Item::Action { label, .. }
+                    if label.contains("Exclude from this comparison")
+            )),
+            "the tab menu does not gain the context menu item (S1)"
+        );
+    }
+
+    #[test]
+    fn type_to_search_matches_visible_rows_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = exclusion_tab(dir.path(), &["skip", "needle"], Some(("skip", "target")));
+        let skip = row_of(&tab, &["skip"]);
+        assert!(!tab.tree.node(skip).expanded, "the child stays collapsed");
+
+        let _ = tab.start_search("target".into());
+        assert!(
+            tab.sel.cursor.is_none(),
+            "a row hidden by collapsing never matches (S5)"
+        );
+
+        let _ = tab.start_search("needle".into());
+        assert_eq!(
+            tab.sel.cursor,
+            Some(row_of(&tab, &["needle"])),
+            "a visible row matches (S5)"
+        );
     }
 
     fn two_folder_fixture(dir: &Path) -> (DirDiff, Vec<PathBuf>) {

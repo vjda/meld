@@ -169,6 +169,7 @@ actions! {
         "folder-copy-left": "Copy to left", PushLeft, Folder, App, &["Alt+Left"];
         "folder-copy-right": "Copy to right", PushRight, Folder, App, &["Alt+Right"];
         "folder-delete": "Delete selected", Delete, Folder, App, FOLDER_DELETE;
+        "exclude-from-comparison": "Exclude from this comparison", ExcludeFromComparison, FileFolder, App, &[];
         "folder-find-next": "Find Next", FindNext, Folder, Search, &["Primary+G"];
         "folder-find-previous": "Find Previous", FindPrevious, Folder, Search, &["Primary+Shift+G"];
     }
