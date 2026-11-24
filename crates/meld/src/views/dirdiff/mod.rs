@@ -10,6 +10,7 @@
 //! archives open as folders ([`archive`]).
 
 mod archive;
+mod exclusions;
 mod format;
 mod keys;
 mod linkmap;
@@ -328,6 +329,10 @@ pub struct DirDiff {
     /// Panes showing archives.
     archives: Vec<Option<archive::ArchivePane>>,
     next_archive: u64,
+    /// Row keys hidden in every pane of this tab (S2, S4).
+    exclusions: Vec<Vec<String>>,
+    /// Excluded keys the last root scan found missing on disk (S8, S10).
+    stale_exclusions: Vec<Vec<String>>,
 }
 
 fn filters_from(settings: &[FilterSetting], kind: FilterKind) -> Vec<FilterEntry> {
@@ -434,6 +439,8 @@ impl DirDiff {
             context_pending: false,
             archives: (0..n).map(|_| None).collect(),
             next_archive: 1,
+            exclusions: Vec::new(),
+            stale_exclusions: Vec::new(),
         };
         tab.update_metrics(shared);
         tab.comparison = FolderComparison::new(
@@ -454,6 +461,8 @@ impl DirDiff {
     /// Starts opening the archive given for `pane` as a folder.
     fn open_archive(&mut self, pane: usize) -> Task<Message> {
         let path = self.roots[pane].clone();
+        // Opening an archive clears the tab's exclusions (S10).
+        self.clear_exclusions();
         let generation = self.next_archive;
         self.next_archive += 1;
         self.archives[pane] = Some(archive::ArchivePane {
@@ -612,7 +621,7 @@ impl DirDiff {
                 apply_text_filters: self.apply_text_filters,
             },
             status_filters: StatusFilters::from_names(&settings.folder_status_filters),
-            excluded: Vec::new(),
+            excluded: self.exclusions.clone(),
         }
     }
 
@@ -622,6 +631,34 @@ impl DirDiff {
             self.name_filters.clone(),
             self.text_filters.clone(),
         );
+    }
+
+    // --- Exclusions -------------------------------------------------------
+
+    /// Hides the rows of `keys` in every pane and rescans once (S2, S4, S5).
+    #[allow(dead_code)] // wired by T3
+    fn exclude_rows(&mut self, keys: &[Vec<String>], settings: &Settings) -> Task<Message> {
+        for key in keys {
+            exclusions::absorb(&mut self.exclusions, key);
+        }
+        self.rebuild_comparison(settings);
+        self.start_scan(true)
+    }
+
+    /// Restores `keys`, then rescans once (S5).
+    #[allow(dead_code)] // wired by T3
+    fn restore_rows(&mut self, keys: &[Vec<String>], settings: &Settings) -> Task<Message> {
+        for key in keys {
+            exclusions::restore(&mut self.exclusions, key);
+        }
+        self.rebuild_comparison(settings);
+        self.start_scan(true)
+    }
+
+    /// Drops the tab's exclusions: the folders it compared changed (S10).
+    fn clear_exclusions(&mut self) {
+        self.exclusions.clear();
+        self.stale_exclusions.clear();
     }
 
     // --- Scanning ---------------------------------------------------------
@@ -648,6 +685,7 @@ impl DirDiff {
         self.issues = ScanIssues::default();
         self.ops.clear();
         self.marked = None;
+        self.stale_exclusions.clear();
         self.model_gen += 1;
         let pane = self.sel.pane.min(self.panes() - 1);
         self.sel = Selection::default();
@@ -745,6 +783,12 @@ impl DirDiff {
                     self.progress.clear();
                 }
                 self.refresh_visible();
+            }
+            ScanEvent::Stale(keys) => {
+                // A folder rescan reports the keys below one folder only.
+                if self.jobs[index].root {
+                    self.stale_exclusions = keys;
+                }
             }
         }
         Task::none()
@@ -1431,6 +1475,8 @@ impl DirDiff {
                 self.labels[pane].clear();
                 // Unmounts or deletes a previously opened archive.
                 self.archives[pane] = None;
+                // A changed pane folder clears the tab's exclusions (S10).
+                self.clear_exclusions();
                 if self.ready() {
                     events.push(Event::Recent(Comparison::Folders {
                         paths: self.shown_paths(),
@@ -3014,6 +3060,8 @@ mod tests {
             context_pending: false,
             archives: vec![None, None],
             next_archive: 1,
+            exclusions: Vec::new(),
+            stale_exclusions: Vec::new(),
         };
         (tab, root, child)
     }
@@ -3431,5 +3479,156 @@ mod tests {
         assert_eq!(row.names, ["left", "right"]);
         assert!(row.is_dir);
         assert_eq!(row.status.panes.len(), 2);
+    }
+
+    fn exclusion_key(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn two_folder_fixture(dir: &Path) -> (DirDiff, Vec<PathBuf>) {
+        let roots = vec![dir.join("left"), dir.join("right")];
+        for root in &roots {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let (tab, _, _) = folder_fixture(roots.clone());
+        (tab, roots)
+    }
+
+    #[test]
+    fn a_new_tab_starts_without_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        for root in &roots {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let mut shared = Shared::for_test();
+        let (tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
+        assert!(tab.exclusions.is_empty(), "a new tab starts empty (S10)");
+        assert!(tab.stale_exclusions.is_empty());
+    }
+
+    #[test]
+    fn folder_options_scan_with_the_tab_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, _) = two_folder_fixture(dir.path());
+        let shared = Shared::for_test();
+        assert!(tab.folder_options(&shared.settings).excluded.is_empty());
+        tab.exclusions = vec![exclusion_key(&["noise"]), exclusion_key(&["skip", "deep"])];
+        assert_eq!(
+            tab.folder_options(&shared.settings).excluded,
+            tab.exclusions,
+            "every rebuild scans with the tab's exclusions (S2)"
+        );
+    }
+
+    #[test]
+    fn excluding_rows_absorbs_the_keys_and_rescans_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, _) = two_folder_fixture(dir.path());
+        let shared = Shared::for_test();
+        let first = tab.next_job;
+        let _ = tab.exclude_rows(
+            &[exclusion_key(&["skip"]), exclusion_key(&["skip", "deep"])],
+            &shared.settings,
+        );
+        assert_eq!(tab.exclusions, [exclusion_key(&["skip"])]);
+        assert_eq!(tab.comparison.options.excluded, tab.exclusions);
+        assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
+        assert_eq!(tab.jobs[0].id, first);
+
+        let _ = tab.restore_rows(&[exclusion_key(&["skip"])], &shared.settings);
+        assert!(tab.exclusions.is_empty());
+        assert!(tab.comparison.options.excluded.is_empty());
+        assert_eq!(tab.jobs.len(), 1, "one restore rescans once (S5)");
+        assert_eq!(tab.jobs[0].id, first + 1);
+    }
+
+    #[test]
+    fn a_root_scan_stores_its_stale_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, roots) = two_folder_fixture(dir.path());
+        tab.exclusions = vec![exclusion_key(&["gone"])];
+        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
+        let _ = tab.start_scan(true);
+        assert!(
+            tab.stale_exclusions.is_empty(),
+            "a new scan clears the stale list (S8)"
+        );
+
+        let id = tab.jobs[0].id;
+        let mut events = Vec::new();
+        let stale = vec![exclusion_key(&["gone"])];
+        let _ = tab.handle_scan(id, ScanEvent::Stale(stale.clone()), &mut events);
+        assert_eq!(tab.stale_exclusions, stale);
+
+        // A folder rescan covers one folder only, so it keeps the list.
+        tab.jobs.push(Job {
+            id: 99,
+            base: tab.tree.root().unwrap(),
+            root: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            differences: false,
+        });
+        let _ = tab.handle_scan(99, ScanEvent::Stale(Vec::new()), &mut events);
+        assert_eq!(tab.stale_exclusions, stale);
+
+        // A finished job, or one the scan does not know, changes nothing.
+        let _ = tab.handle_scan(1234, ScanEvent::Stale(Vec::new()), &mut events);
+        assert_eq!(tab.stale_exclusions, stale);
+        assert_eq!(tab.roots, roots);
+    }
+
+    #[test]
+    fn refresh_swap_and_filter_changes_keep_the_tab_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, _) = two_folder_fixture(dir.path());
+        let mut shared = Shared::for_test();
+        let keys = vec![exclusion_key(&["skip"]), exclusion_key(&["noise.log"])];
+        for message in [
+            Message::Refresh,
+            Message::Swap,
+            Message::ToggleIgnoreCase,
+            Message::ToggleTextFilters,
+        ] {
+            tab.exclusions = keys.clone();
+            let mut events = Vec::new();
+            let _ = tab.update(message.clone(), &mut shared, &mut events);
+            assert_eq!(tab.exclusions, keys, "{message:?} keeps the exclusions");
+        }
+    }
+
+    #[test]
+    fn browsing_a_pane_clears_the_tab_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, roots) = two_folder_fixture(dir.path());
+        let mut shared = Shared::for_test();
+        tab.exclusions = vec![exclusion_key(&["skip"])];
+        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
+        let mut events = Vec::new();
+        let _ = tab.update(
+            Message::Browsed(1, Some(roots[0].clone())),
+            &mut shared,
+            &mut events,
+        );
+        assert!(
+            tab.exclusions.is_empty(),
+            "changing a pane's folder clears them (S10)"
+        );
+        assert!(tab.stale_exclusions.is_empty());
+    }
+
+    #[test]
+    fn opening_an_archive_clears_the_tab_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, roots) = two_folder_fixture(dir.path());
+        tab.exclusions = vec![exclusion_key(&["skip"])];
+        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
+        let _ = tab.open_archive(0);
+        assert!(
+            tab.exclusions.is_empty(),
+            "opening an archive clears them (S10)"
+        );
+        assert!(tab.stale_exclusions.is_empty());
+        assert_eq!(tab.shown_path(0), roots[0]);
     }
 }
