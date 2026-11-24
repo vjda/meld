@@ -463,6 +463,18 @@ pub struct FolderOptions {
     pub compare: CompareArgs,
     /// Which states are shown
     pub status_filters: StatusFilters,
+    /// Row keys hidden in every pane: names from the compared roots
+    /// down, matched exactly against the first pane's spelling
+    pub excluded: Vec<Vec<String>>,
+}
+
+impl FolderOptions {
+    /// Whether a row key is excluded; names match exactly
+    ///
+    /// The empty key names the root row, which is never excluded
+    pub fn is_excluded(&self, key: &[String]) -> bool {
+        !key.is_empty() && self.excluded.iter().any(|e| e.as_slice() == key)
+    }
 }
 
 /// One pane's details for a row
@@ -910,6 +922,18 @@ impl FolderComparison {
         symlinks: &mut SymlinkTracker,
         cancel: Option<&AtomicBool>,
     ) -> Option<DirScan> {
+        self.scan_level(roots, symlinks, cancel, &[])
+    }
+
+    /// One folder level; `key` names the folder, so excluded rows below it
+    /// can be matched
+    fn scan_level(
+        &self,
+        roots: &[PathBuf],
+        symlinks: &mut SymlinkTracker,
+        cancel: Option<&AtomicBool>,
+        key: &[String],
+    ) -> Option<DirScan> {
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let n = roots.len();
         let mut errors = Vec::new();
@@ -1029,6 +1053,14 @@ impl FolderComparison {
             if cancelled() {
                 return None;
             }
+            // An excluded row is dropped before any status work, so its
+            // subtree is never scanned. Its key is the folder's key plus the
+            // canonical, first-pane name
+            let mut row_key = key.to_vec();
+            row_key.push(names[0].clone());
+            if self.options.is_excluded(&row_key) {
+                continue;
+            }
             let paths = join(&names);
             if !self.passes_status_filters(&paths) {
                 continue;
@@ -1072,7 +1104,7 @@ impl FolderComparison {
     pub fn walk(&self, roots: &[PathBuf]) -> Walk {
         Walk {
             comparison: self.clone(),
-            stack: vec![(Vec::new(), roots.to_vec())],
+            stack: vec![(Vec::new(), roots.to_vec(), Vec::new())],
             symlinks: SymlinkTracker::default(),
             cancel: None,
         }
@@ -1107,7 +1139,7 @@ pub struct WalkItem {
 #[derive(Debug)]
 pub struct Walk {
     comparison: FolderComparison,
-    stack: Vec<(Vec<usize>, Vec<PathBuf>)>,
+    stack: Vec<(Vec<usize>, Vec<PathBuf>, Vec<String>)>,
     symlinks: SymlinkTracker,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -1129,21 +1161,24 @@ impl Iterator for Walk {
             if self.cancelled() {
                 return None;
             }
-            let (tree_path, roots) = self.stack.pop()?;
+            let (tree_path, roots, key) = self.stack.pop()?;
             // Rows whose folders have vanished are skipped
             if !roots.iter().any(|r| r.is_dir()) {
                 continue;
             }
-            let scan = self.comparison.scan_dir_cancellable(
+            let scan = self.comparison.scan_level(
                 &roots,
                 &mut self.symlinks,
                 self.cancel.as_deref(),
+                &key,
             )?;
             for (i, child) in scan.children.iter().enumerate().rev() {
                 if child.is_dir {
                     let mut path = tree_path.clone();
                     path.push(i);
-                    self.stack.push((path, child.paths.clone()));
+                    let mut child_key = key.clone();
+                    child_key.push(child.names[0].clone());
+                    self.stack.push((path, child.paths.clone(), child_key));
                 }
             }
             return Some(WalkItem { tree_path, scan });
@@ -1706,5 +1741,181 @@ mod tests {
             .scan_dir(&[a.clone(), a], &mut SymlinkTracker::default());
         assert_eq!(scan.invalid_filenames.len(), 2);
         assert_eq!(scan.invalid_filenames[0].name, "bad\\xffname");
+    }
+
+    fn excluded_comparison(
+        excluded: &[&[&str]],
+        status_filters: StatusFilters,
+    ) -> FolderComparison {
+        let options = FolderOptions {
+            status_filters,
+            excluded: excluded
+                .iter()
+                .map(|k| k.iter().map(|s| s.to_string()).collect())
+                .collect(),
+            ..FolderOptions::default()
+        };
+        FolderComparison::new(options, Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn excluded_file_is_skipped_in_every_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("keep.txt"), b"x").unwrap();
+        fs::write(b.join("keep.txt"), b"x").unwrap();
+        fs::write(a.join("noise.log"), b"one").unwrap();
+        fs::write(b.join("noise.log"), b"two").unwrap();
+        let roots = vec![a, b];
+
+        let all =
+            comparison(StatusFilters::default()).scan_dir(&roots, &mut SymlinkTracker::default());
+        assert_eq!(all.children.len(), 2);
+        assert!(all.differences);
+
+        let cmp = excluded_comparison(&[&["noise.log"]], StatusFilters::default());
+        let scan = cmp.scan_dir(&roots, &mut SymlinkTracker::default());
+        assert_eq!(
+            names(&scan),
+            vec![("keep.txt".into(), false, State::Normal)]
+        );
+        assert!(!scan.differences);
+        assert_eq!(scan.outcome, ScanOutcome::Entries);
+    }
+
+    #[test]
+    fn excluded_folder_subtree_is_not_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        for root in [&a, &b] {
+            fs::create_dir_all(root.join("keep")).unwrap();
+            fs::create_dir_all(root.join("skip")).unwrap();
+            fs::write(root.join("keep/f.txt"), b"x").unwrap();
+            fs::write(root.join("skip/s.txt"), b"one").unwrap();
+        }
+        fs::write(b.join("skip/s.txt"), b"two").unwrap();
+        let roots = vec![a, b];
+
+        let cmp = excluded_comparison(&[&["skip"]], StatusFilters::default());
+        let mut walk = cmp.walk(&roots);
+        let items: Vec<WalkItem> = walk.by_ref().collect();
+        let listed: Vec<&str> = items[0]
+            .scan
+            .children
+            .iter()
+            .map(|r| r.names[0].as_str())
+            .collect();
+        assert_eq!(listed, vec!["keep"]);
+        assert_eq!(items.len(), 2, "only the root and keep are scanned");
+        assert!(
+            items
+                .iter()
+                .all(|i| !i.scan.roots.iter().any(|r| r.ends_with("skip"))),
+            "the excluded folder is never scanned"
+        );
+    }
+
+    #[test]
+    fn exclusion_matching_is_exact_with_ignore_case_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("Readme"), b"x").unwrap();
+        fs::write(b.join("readme"), b"x").unwrap();
+        let roots = vec![a, b];
+
+        let insensitive = |excluded: &[&[&str]]| {
+            let options = FolderOptions {
+                ignore_case: true,
+                excluded: excluded
+                    .iter()
+                    .map(|k| k.iter().map(|s| s.to_string()).collect())
+                    .collect(),
+                ..FolderOptions::default()
+            };
+            FolderComparison::new(options, Vec::new(), Vec::new())
+        };
+
+        // The other pane's spelling is not the row key
+        let scan = insensitive(&[&["readme"]]).scan_dir(&roots, &mut SymlinkTracker::default());
+        assert_eq!(scan.children.len(), 1);
+        assert_eq!(scan.children[0].names[0], "Readme");
+
+        // The canonical, first-pane spelling is the key
+        let scan = insensitive(&[&["Readme"]]).scan_dir(&roots, &mut SymlinkTracker::default());
+        assert!(scan.children.is_empty());
+    }
+
+    #[test]
+    fn exclusion_keeps_the_empty_folder_outcome_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("noise.txt"), b"one").unwrap();
+        fs::write(b.join("noise.txt"), b"two").unwrap();
+        let roots = vec![a, b];
+
+        // The row is a difference, so it is listed without the exclusion
+        let listed =
+            comparison(StatusFilters::default()).scan_dir(&roots, &mut SymlinkTracker::default());
+        assert_eq!(listed.outcome, ScanOutcome::Entries);
+
+        // Default filters: the emptied, identical folder keeps its placeholder
+        let cmp = excluded_comparison(&[&["noise.txt"]], StatusFilters::default());
+        let scan = cmp.scan_dir(&roots, &mut SymlinkTracker::default());
+        assert!(scan.children.is_empty());
+        assert_eq!(scan.outcome, ScanOutcome::Empty);
+
+        // Normal status filter off: the emptied folder is pruned
+        let hidden = StatusFilters {
+            normal: false,
+            new: true,
+            modified: true,
+        };
+        let cmp = excluded_comparison(&[&["noise.txt"]], hidden);
+        let scan = cmp.scan_dir(&roots, &mut SymlinkTracker::default());
+        assert!(scan.children.is_empty());
+        assert_eq!(scan.outcome, ScanOutcome::Prune);
+    }
+
+    #[test]
+    fn empty_exclusion_set_changes_nothing() {
+        assert!(FolderOptions::default().excluded.is_empty());
+        let dir = create_sample_dir();
+        let roots = vec![dir.path().join("a"), dir.path().join("b")];
+        let cmp = comparison(StatusFilters::default());
+        let scan = cmp.scan_dir(&roots, &mut SymlinkTracker::default());
+        assert_eq!(
+            names(&scan),
+            vec![
+                ("c".into(), true, State::Normal),
+                ("d".into(), true, State::Normal),
+                ("e".into(), true, State::Normal),
+                ("a.txt".into(), false, State::New),
+                ("b.txt".into(), false, State::New),
+                ("crlf.txt".into(), false, State::New),
+                ("crlftrailing.txt".into(), false, State::New),
+                ("lf.txt".into(), false, State::New),
+                ("lftrailing.txt".into(), false, State::New),
+            ]
+        );
+        let mut walk = cmp.walk(&roots);
+        let items: Vec<WalkItem> = walk.by_ref().collect();
+        assert_eq!(items.len(), 7);
+    }
+
+    #[test]
+    fn an_empty_exclusion_key_never_excludes_the_root() {
+        let cmp = excluded_comparison(&[&[]], StatusFilters::default());
+        assert!(!cmp.options.is_excluded(&[]));
+        assert!(!cmp.options.is_excluded(&["a".to_string()]));
     }
 }

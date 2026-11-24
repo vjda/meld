@@ -612,6 +612,7 @@ impl DirDiff {
                 apply_text_filters: self.apply_text_filters,
             },
             status_filters: StatusFilters::from_names(&settings.folder_status_filters),
+            excluded: Vec::new(),
         }
     }
 
