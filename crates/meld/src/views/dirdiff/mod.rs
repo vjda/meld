@@ -1338,18 +1338,19 @@ impl DirDiff {
             .into_iter()
             .rev()
             .filter(|&id| Some(id) != self.tree.root())
-            .filter_map(|id| self.tree.row(id).map(|row| (id, &row.paths[pane])))
+            .filter_map(|id| self.tree.row(id).map(|row| (id, row)))
             .collect();
         let count = delete_warning::affected_count(
             &self.exclusions,
             targets
                 .iter()
-                .map(|&(id, path)| (self.tree.key(id), path.as_path())),
-            &self.comparison.options,
+                .map(|&(id, row)| (self.tree.key(id), row.paths.as_slice())),
+            pane,
+            &self.comparison,
         );
-        let ops = targets.into_iter().map(|(node, path)| Op::Delete {
+        let ops = targets.into_iter().map(|(node, row)| Op::Delete {
             node,
-            path: path.clone(),
+            path: row.paths[pane].clone(),
             permanently: false,
         });
         if count == 0 {
