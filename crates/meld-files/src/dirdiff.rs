@@ -469,6 +469,20 @@ pub struct FolderOptions {
 }
 
 impl FolderOptions {
+    /// The key used to match a filename across panes, not a stored row key.
+    pub fn name_key(&self, name: &str) -> String {
+        let mut key = if self.ignore_case {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        };
+        if self.normalize_encoding {
+            // NFC or NFD would work; this is for matching only
+            key = key.nfc().collect();
+        }
+        key
+    }
+
     /// Whether a row key is excluded; names match exactly
     ///
     /// The empty key names the root row, which is never excluded (S3)
@@ -639,15 +653,7 @@ impl<'a> CanonicalListing<'a> {
     }
 
     fn add(&mut self, pane: usize, item: &str) {
-        let mut ci = item.to_string();
-        if self.options.ignore_case {
-            ci = ci.to_lowercase();
-        }
-        if self.options.normalize_encoding {
-            // NFC or NFD would work; this is for matching only
-            ci = ci.nfc().collect();
-        }
-
+        let ci = self.options.name_key(item);
         let idx = *self.index.entry(ci.clone()).or_insert_with(|| {
             self.items.push(vec![None; self.n]);
             self.items.len() - 1
