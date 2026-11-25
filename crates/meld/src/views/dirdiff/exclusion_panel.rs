@@ -8,21 +8,25 @@ use iced::{Element, Length};
 use super::Message;
 use crate::ui;
 
-pub(super) fn bar(count: usize) -> Element<'static, Message> {
-    container(
-        row![
-            text(tr!("{count} exclusions in this comparison", count = count))
-                .size(14)
-                .width(Length::Fill),
-            ui::text_button(tr!("Manage"), Some(Message::ToggleExclusions)),
-        ]
-        .spacing(8)
-        .align_y(iced::Center),
-    )
-    .padding([4, 12])
-    .width(Length::Fill)
-    .style(ui::header_bar)
-    .into()
+pub(super) fn bar(count: usize, added: Option<usize>) -> Element<'static, Message> {
+    let mut bar = row![
+        text(tr!("{count} exclusions in this comparison", count = count))
+            .size(14)
+            .width(Length::Fill)
+    ]
+    .spacing(8)
+    .align_y(iced::Center);
+    if let Some(added) = added {
+        bar = bar
+            .push(text(tr!("{count} exclusions added ·", count = added)).size(14))
+            .push(ui::text_button(tr!("Undo"), Some(Message::UndoExclusion)));
+    }
+    let manage = ui::text_button(tr!("Manage"), Some(Message::ToggleExclusions));
+    container(bar.push(manage))
+        .padding([4, 12])
+        .width(Length::Fill)
+        .style(ui::header_bar)
+        .into()
 }
 
 /// The base starts just below the bar. Keep its layout when the panel opens.
