@@ -1821,8 +1821,9 @@ impl DirDiff {
                 self.labels[pane].clear();
                 // Unmounts or deletes a previously opened archive.
                 self.archives[pane] = None;
-                // A changed pane folder clears the tab's exclusions (S10).
+                // Clear the scanner's exclusions as well as the tab state (S10).
                 self.clear_exclusions();
+                self.comparison.options.excluded.clear();
                 if self.ready() {
                     events.push(Event::Recent(Comparison::Folders {
                         paths: self.shown_paths(),
@@ -5962,19 +5963,63 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut tab, roots) = two_folder_fixture(dir.path());
         let mut shared = Shared::for_test();
-        tab.exclusions = vec![exclusion_key(&["skip"])];
-        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
+        let replacement = dir.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(roots[1].join("noise.txt"), "old folder").unwrap();
+        std::fs::write(replacement.join("noise.txt"), "replacement folder").unwrap();
+        tab.exclusions = vec![exclusion_key(&["noise.txt"])];
+        tab.rebuild_comparison(&shared.settings);
         let mut events = Vec::new();
-        let _ = tab.update(
-            Message::Browsed(1, Some(roots[0].clone())),
+        assert_eq!(
+            tab.update(Message::Refresh, &mut shared, &mut events)
+                .units(),
+            1
+        );
+        finish_scan(&mut tab);
+        assert!(!tab.search_names().contains(&"noise.txt".into()));
+        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
+
+        let scan = tab.update(
+            Message::Browsed(1, Some(replacement.clone())),
             &mut shared,
             &mut events,
         );
+        assert_eq!(scan.units(), 1);
+        assert_eq!(tab.roots[1], replacement);
         assert!(
             tab.exclusions.is_empty(),
             "changing a pane's folder clears them (S10)"
         );
         assert!(tab.stale_exclusions.is_empty());
+        finish_scan(&mut tab);
+        assert!(
+            tab.search_names().contains(&"noise.txt".into()),
+            "the first scan must show the previously excluded name in the new folder (S10)"
+        );
+    }
+
+    #[test]
+    fn browsing_without_exclusions_shows_the_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, roots) = two_folder_fixture(dir.path());
+        let mut shared = Shared::for_test();
+        let replacement = dir.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(roots[1].join("old.txt"), "old folder").unwrap();
+        std::fs::write(replacement.join("new.txt"), "replacement folder").unwrap();
+        let mut events = Vec::new();
+        let scan = tab.update(
+            Message::Browsed(1, Some(replacement.clone())),
+            &mut shared,
+            &mut events,
+        );
+        assert_eq!(scan.units(), 1);
+        assert_eq!(tab.roots[1], replacement);
+        finish_scan(&mut tab);
+        let names = tab.search_names();
+        assert!(names.contains(&"new.txt".into()));
+        assert!(!names.contains(&"old.txt".into()));
+        assert!(tab.exclusions.is_empty());
     }
 
     #[test]
