@@ -3,30 +3,128 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use iced::Element;
 use iced::widget::{button, text};
+use iced::{Element, Task};
 use meld_files::FolderComparison;
 
-use super::{Message, Op};
+use super::{Message, Op, scan::background};
 use crate::ui;
 
-/// A warning owns the original batch, independently of file operation dialogs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    device: u64,
+    inode: u64,
+    kind: fs::FileType,
+}
+
+impl Identity {
+    pub fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            kind: metadata.file_type(),
+        })
+    }
+}
+
+pub(super) struct Check {
+    pub excluded: Vec<Vec<String>>,
+    pub targets: Vec<(Vec<String>, Vec<PathBuf>)>,
+    pub pane: usize,
+    pub comparison: FolderComparison,
+    pub visible: HashSet<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Checked {
+    pub impact: Impact,
+    pub identities: Vec<Identity>,
+}
+
+impl Check {
+    pub fn run(&self) -> Option<Checked> {
+        // Capture before probing. Acceptance must not substitute a newer object.
+        let identities = self
+            .targets
+            .iter()
+            .map(|(_, paths)| Identity::read(&paths[self.pane]))
+            .collect::<Option<_>>()?;
+        let impact = assess(
+            &self.excluded,
+            self.targets
+                .iter()
+                .map(|(key, paths)| (key.as_slice(), paths.as_slice())),
+            self.pane,
+            &self.comparison,
+            &self.visible,
+        );
+        Some(Checked { impact, identities })
+    }
+}
+
+pub(super) enum Phase {
+    Checking(Arc<Check>),
+    Confirming(Impact),
+    Validating,
+}
+
+/// Owns the original batch through the off-thread check and confirmation.
 pub(super) struct Warning {
     pub id: u64,
-    pub count: usize,
+    pub phase: Phase,
     pub ops: Vec<Op>,
 }
 
 impl Warning {
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn probe(&self) -> Task<Message> {
+        let Phase::Checking(check) = &self.phase else {
+            return Task::none();
+        };
+        let check = Arc::clone(check);
+        let id = self.id;
+        Task::perform(
+            async move { background(move || check.run()).await.flatten() },
+            move |result| Message::DeleteProbeFinished(id, result),
+        )
+    }
+
+    pub fn impact(&self) -> Option<Impact> {
+        match self.phase {
+            Phase::Confirming(impact) => Some(impact),
+            _ => None,
+        }
+    }
+
+    pub fn validate(&self) -> Task<Message> {
+        let ops = self.ops.clone();
+        let id = self.id;
+        Task::perform(
+            async move { background(move || valid_targets(&ops)).await },
+            move |result| Message::DeleteValidationFinished(id, result == Some(true)),
+        )
+    }
+
+    pub fn view(&self, impact: Impact) -> Element<'_, Message> {
+        let mut body = Vec::new();
+        if impact.count > 0 {
+            body.push(tr!(
+                "The selection contains {count} exclusions from this comparison; their hidden contents will also be deleted",
+                count = impact.count
+            ));
+        }
+        if impact.possible {
+            body.push(tr!(
+                "The selection may contain hidden contents from this comparison's exclusions; these contents will also be deleted"
+            ).to_string());
+        }
         ui::modal::dialog(
             tr!("Move to Trash?"),
-            text(tr!(
-                "The selection contains {count} exclusions from this comparison; their hidden contents will also be deleted",
-                count = self.count
-            )),
+            text(body.join("\n\n")),
             vec![
                 button(text(tr!("Cancel")))
                     .style(button::secondary)
@@ -41,22 +139,51 @@ impl Warning {
     }
 }
 
-/// Count distinct excluded keys strictly below the selected targets in this pane.
-/// The other paths provide spelling evidence, not additional deletion targets.
-pub(super) fn affected_count<'a>(
+pub(super) fn valid_targets(ops: &[Op]) -> bool {
+    ops.iter().all(Op::target_unchanged)
+}
+
+pub(super) fn targets_changed() -> String {
+    tr!(
+        "The selected paths changed or could not be verified. Refresh the comparison and try again."
+    )
+    .into()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Impact {
+    pub count: usize,
+    pub possible: bool,
+}
+
+impl Impact {
+    pub fn needs_warning(self) -> bool {
+        self.count > 0 || self.possible
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Presence {
+    Absent,
+    Possible,
+    Exact,
+}
+
+/// Check distinct stored keys below the targets. Other panes provide spelling
+/// evidence, but cannot rule out contents still hidden in the displayed model.
+pub(super) fn assess<'a>(
     excluded: &[Vec<String>],
-    targets: impl IntoIterator<Item = (Vec<String>, &'a [PathBuf])>,
+    targets: impl IntoIterator<Item = (&'a [String], &'a [PathBuf])>,
     pane: usize,
     comparison: &FolderComparison,
-) -> usize {
-    if excluded.is_empty() {
-        return 0;
-    }
+    visible: &HashSet<PathBuf>,
+) -> Impact {
     let mut probe = Probe {
         comparison,
+        visible,
         directories: HashMap::new(),
     };
-    let mut affected = HashSet::new();
+    let mut affected = HashMap::new();
     let match_names = comparison.options.ignore_case || comparison.options.normalize_encoding;
     for (parent, paths) in targets {
         let earlier: Vec<_> = if match_names {
@@ -65,15 +192,18 @@ pub(super) fn affected_count<'a>(
             Vec::new()
         };
         for key in excluded.iter().map(Vec::as_slice) {
-            if !affected.contains(key)
-                && let Some(suffix) = key.strip_prefix(parent.as_slice())
-                && probe.may_contain(&paths[pane], &earlier, suffix)
-            {
-                affected.insert(key);
+            if let Some(suffix) = key.strip_prefix(parent) {
+                let presence = affected.entry(key).or_insert(Presence::Absent);
+                if *presence != Presence::Exact {
+                    *presence = (*presence).max(probe.presence(&paths[pane], &earlier, suffix));
+                }
             }
         }
     }
-    affected.len()
+    Impact {
+        count: affected.values().filter(|&&p| p == Presence::Exact).count(),
+        possible: affected.values().any(|&p| p == Presence::Possible),
+    }
 }
 
 #[derive(Clone)]
@@ -168,6 +298,7 @@ impl Listing {
 
 struct Probe<'a> {
     comparison: &'a FolderComparison,
+    visible: &'a HashSet<PathBuf>,
     directories: HashMap<PathBuf, Listing>,
 }
 
@@ -178,55 +309,71 @@ impl Probe<'_> {
             .or_insert_with(|| Listing::read(path, self.comparison))
     }
 
-    fn may_contain(&mut self, path: &Path, earlier: &[Peer], suffix: &[String]) -> bool {
+    fn presence(&mut self, path: &Path, earlier: &[Peer], suffix: &[String]) -> Presence {
         let [name, rest @ ..] = suffix else {
-            return false;
+            return Presence::Absent;
         };
         let folded = self.comparison.options.name_key(name);
         let listing = self.listing(path);
         if listing.partial {
             // An incomplete target listing cannot rule out a matching entry.
-            return true;
+            return Presence::Possible;
         }
         let Some(matches) = listing.matches.get(&folded).cloned() else {
-            return false;
+            return Presence::Absent;
         };
         matches
             .iter()
-            .any(|entry| self.entry_may_match(entry, earlier, &folded, name, rest))
+            .map(|entry| self.entry_presence(entry, earlier, &folded, name, rest))
+            .max()
+            .unwrap_or(Presence::Absent)
     }
 
-    fn entry_may_match(
+    fn entry_presence(
         &mut self,
         entry: &Entry,
         earlier: &[Peer],
         folded: &str,
         name: &str,
         rest: &[String],
-    ) -> bool {
+    ) -> Presence {
         let leaf = rest.is_empty();
-        if !leaf && entry.file_type.is_some_and(|kind| !kind.is_dir()) {
-            return false;
+        if leaf && self.visible.contains(&entry.path)
+            || !leaf && entry.file_type.is_some_and(|kind| !kind.is_dir())
+        {
+            return Presence::Absent;
         }
-        // With no earlier peers, the target supplies the row spelling itself.
+        let descend = |probe: &mut Self, exact: bool, peers: &[Peer]| {
+            let child = if leaf {
+                Presence::Exact
+            } else {
+                probe.presence(&entry.path, peers, rest)
+            };
+            if exact {
+                child
+            } else {
+                child.min(Presence::Possible)
+            }
+        };
         if earlier.is_empty() {
-            return entry.name == name && (leaf || self.may_contain(&entry.path, &[], rest));
+            return descend(self, entry.name == name, &[]);
         }
         let groups = entry.groups(self.comparison);
-        // Exact skipped entries still count, including dangling symlinks.
-        if groups.len() != 1
-            && entry.name == name
-            && (leaf || self.may_contain(&entry.path, &[], rest))
-        {
-            return true;
-        }
-        groups.iter().any(|&group| {
-            if !leaf && group != Group::Directory {
-                return false;
+        // Skipped entries can still be present, including dangling symlinks.
+        let mut presence = if groups.len() != 1 {
+            descend(self, entry.name == name, &[])
+        } else {
+            Presence::Absent
+        };
+        for &group in groups {
+            if leaf || group == Group::Directory {
+                let (exact, next) = self.peer_spelling(earlier, folded, name, entry, group);
+                // Peer drift can change the live spelling, not the model. Without
+                // positive evidence of a visible row, keep this as a possible match.
+                presence = presence.max(descend(self, exact, &next));
             }
-            let (exact, next) = self.peer_spelling(earlier, folded, name, entry, group);
-            exact && (leaf || self.may_contain(&entry.path, &next, rest))
-        })
+        }
+        presence
     }
 
     fn peer_listing(&mut self, peer: &Peer) -> Option<&Listing> {
@@ -248,11 +395,11 @@ impl Probe<'_> {
     ) -> (bool, Vec<Peer>) {
         let comparison = self.comparison;
         let mut first = None;
-        let mut possible_exact = false;
+        let mut uncertain_first = false;
         let mut next = Vec::new();
         for peer in earlier {
             let Some(listing) = self.peer_listing(peer) else {
-                possible_exact |= first.is_none();
+                uncertain_first |= first.is_none();
                 next.push(Peer::Unknown);
                 continue;
             };
@@ -271,14 +418,17 @@ impl Probe<'_> {
                     }
                     break;
                 }
-                possible_exact |= first.is_none() && entry.name == name;
+                uncertain_first |= first.is_none();
                 if !uncertain && group == Group::Directory {
                     next.push(Peer::Unknown);
                 }
                 uncertain = true;
             }
         }
-        (possible_exact || first.unwrap_or(target.name == name), next)
+        (
+            !uncertain_first && first.unwrap_or(target.name == name),
+            next,
+        )
     }
 }
 
@@ -312,14 +462,23 @@ mod tests {
                 fs::write(path.join(name), "contents").unwrap();
             }
             for pane in 0..paths.len() {
+                let visible = if fixture == "replacement" {
+                    HashSet::from([paths[pane].join("TOKEN.dat")])
+                } else {
+                    HashSet::new()
+                };
                 assert_eq!(
-                    affected_count(
+                    assess(
                         &excluded,
-                        [(parent.clone(), paths.as_slice())],
+                        [(parent.as_slice(), paths.as_slice())],
                         pane,
                         &comparison,
+                        &visible,
                     ),
-                    expected,
+                    Impact {
+                        count: expected,
+                        possible: false
+                    },
                     "{fixture}, pane {pane}"
                 );
             }
