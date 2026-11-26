@@ -378,6 +378,72 @@ fn python_messages_resolve() {
 }
 
 #[test]
+fn spanish_temporary_exclusions_render_approved_copy() {
+    let es = lang("es");
+    for (source, translated) in [
+        (
+            "Exclude from this comparison ({count})",
+            "Excluir de esta comparación ({count})",
+        ),
+        (
+            "{count} exclusions in this comparison",
+            "{count} exclusiones en esta comparación",
+        ),
+        (
+            "{count} exclusions added ·",
+            "{count} exclusiones añadidas ·",
+        ),
+        (
+            "The selection contains {count} exclusions from this comparison; their hidden contents will also be deleted",
+            "La selección contiene {count} exclusiones de esta comparación; su contenido oculto también se borrará",
+        ),
+        (
+            "Identical except for {count} exclusions from this comparison",
+            "Iguales salvo {count} exclusiones de esta comparación",
+        ),
+    ] {
+        for count in [1, 12] {
+            assert_eq!(
+                format(es.lookup("", source), &[], &[("count", &count)]),
+                translated.replace("{count}", &count.to_string()),
+                "Spanish rendering of {source:?} for count {count}"
+            );
+        }
+    }
+    for (source, translated) in [
+        ("Manage", "Gestionar"),
+        (
+            "Exclusions in this comparison",
+            "Exclusiones de esta comparación",
+        ),
+        ("Restore", "Restaurar"),
+        ("Restore all", "Restaurar todas"),
+        ("no longer exists", "ya no existe"),
+        ("Undo", "Deshacer"),
+        (
+            "The selection may contain hidden contents from this comparison's exclusions; these contents will also be deleted",
+            "La selección puede contener contenido oculto de las exclusiones de esta comparación; ese contenido también se borrará",
+        ),
+        ("Move to Trash?", "¿Mover a la papelera?"),
+        ("Move to Trash", "Mover a la papelera"),
+        (
+            "The selected paths changed or could not be verified. Refresh the comparison and try again.",
+            "Las rutas seleccionadas han cambiado o no se han podido verificar. Actualice la comparación y vuelva a intentarlo.",
+        ),
+    ] {
+        assert_eq!(
+            es.lookup("", source),
+            translated,
+            "Spanish rendering of {source:?}"
+        );
+    }
+    assert_eq!(
+        es.lookup("shortcut window", "Exclude from this comparison"),
+        "Excluir de esta comparación"
+    );
+}
+
+#[test]
 fn formats_placeholders() {
     assert_eq!(format("{} of {}", &[&1, &"two"], &[]), "1 of two");
     // Translations may reorder

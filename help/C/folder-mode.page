@@ -64,6 +64,31 @@ on this bar to jump straight to that place in the comparison.
 
 
 
+<section id="folder-mode-temporary-exclusions">
+<title>Temporarily exclude files and folders</title>
+
+<p>
+Select the rows you want to hide. Right-click the selection and choose
+<gui>Exclude from this comparison</gui>. Meld hides the selected rows in
+every pane of this tab. Excluding a folder also hides its contents.
+</p>
+
+<p>
+To show excluded rows again, choose <gui>Manage</gui> on the exclusions
+bar. Choose <gui>Restore</gui> for one entry or <gui>Restore all</gui>
+for every entry. To reverse the last batch, choose <gui>Undo</gui> while
+it is available.
+</p>
+
+<p>
+Exclusions do not change the files on disk or your filter preferences.
+They apply only to this tab. Refresh keeps them. Closing the tab discards them.
+Wait for pending copy or delete operations in this tab before excluding more rows.
+</p>
+</section>
+
+
+
 <section id="folder-navigation">
 <title>Navigating folder comparisons</title>
 

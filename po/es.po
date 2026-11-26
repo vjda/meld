@@ -2669,6 +2669,72 @@ msgstr ""
 msgid "Clear"
 msgstr "Limpiar"
 
+#: crates/meld/src/views/dirdiff/mod.rs:2435
+#, rust-format
+msgid "Exclude from this comparison ({count})"
+msgstr "Excluir de esta comparación ({count})"
+
+#: crates/meld/src/command.rs:322 crates/meld/src/command/bindings.rs:172
+msgctxt "shortcut window"
+msgid "Exclude from this comparison"
+msgstr "Excluir de esta comparación"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:13
+#, rust-format
+msgid "{count} exclusions in this comparison"
+msgstr "{count} exclusiones en esta comparación"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:21
+#, rust-format
+msgid "{count} exclusions added ·"
+msgstr "{count} exclusiones añadidas ·"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:24
+msgid "Manage"
+msgstr "Gestionar"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:63
+msgid "no longer exists"
+msgstr "ya no existe"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:68
+msgid "Restore"
+msgstr "Restaurar"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:77
+msgid "Exclusions in this comparison"
+msgstr "Exclusiones de esta comparación"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:83
+msgid "Restore all"
+msgstr "Restaurar todas"
+
+#: crates/meld/src/views/dirdiff/delete_warning.rs:146
+#, rust-format
+msgid "The selection contains {count} exclusions from this comparison; their hidden contents will also be deleted"
+msgstr "La selección contiene {count} exclusiones de esta comparación; su contenido oculto también se borrará"
+
+#: crates/meld/src/views/dirdiff/delete_warning.rs:152
+msgid "The selection may contain hidden contents from this comparison's exclusions; these contents will also be deleted"
+msgstr "La selección puede contener contenido oculto de las exclusiones de esta comparación; ese contenido también se borrará"
+
+#: crates/meld/src/views/dirdiff/delete_warning.rs:156
+msgid "Move to Trash?"
+msgstr "¿Mover a la papelera?"
+
+#: crates/meld/src/views/dirdiff/delete_warning.rs:163
+msgid "Move to Trash"
+msgstr "Mover a la papelera"
+
+#: crates/meld/src/views/dirdiff/delete_warning.rs:178
+msgid "The selected paths changed or could not be verified. Refresh the comparison and try again."
+msgstr "Las rutas seleccionadas han cambiado o no se han podido verificar. Actualice la comparación y vuelva a intentarlo."
+
+#: crates/meld/src/views/dirdiff/mod.rs:2536
+#, rust-format
+msgid "Identical except for {count} exclusions from this comparison"
+msgstr "Iguales salvo {count} exclusiones de esta comparación"
+
 #~ msgid "The GNOME Project"
 #~ msgstr "El proyecto GNOME"
 
