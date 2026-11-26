@@ -20,7 +20,7 @@ mod model;
 mod scan;
 mod scroll;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,10 +162,22 @@ pub enum Op {
         path: PathBuf,
         permanently: bool,
         expected: Option<delete_warning::Identity>,
+        zero_impact: Option<delete_warning::ZeroImpact>,
     },
 }
 
 impl Op {
+    fn deletion_allowed(&self) -> bool {
+        self.target_unchanged()
+            && match self {
+                Self::Delete {
+                    zero_impact: Some(check),
+                    ..
+                } => check.still_clear() && self.target_unchanged(),
+                _ => true,
+            }
+    }
+
     fn target_unchanged(&self) -> bool {
         match self {
             Self::Delete {
@@ -1369,6 +1381,7 @@ impl DirDiff {
             path: row.paths[pane].clone(),
             permanently: false,
             expected: None,
+            zero_impact: None,
         });
         let keys: Vec<_> = if self.exclusions.is_empty() {
             Vec::new()
@@ -1407,19 +1420,38 @@ impl DirDiff {
         task
     }
 
-    fn delete_visible_paths(&self, pane: usize, targets: &[(NodeId, &Row)]) -> HashSet<PathBuf> {
+    fn delete_visible_paths(
+        &self,
+        pane: usize,
+        targets: &[(NodeId, &Row)],
+    ) -> HashMap<PathBuf, delete_warning::VisibleKind> {
+        use delete_warning::VisibleKind;
         self.tree
             .all_rows()
             .into_iter()
             .filter_map(|id| self.tree.row(id))
-            .filter(|row| row.status.panes[pane].exists)
-            .map(|row| &row.paths[pane])
-            .filter(|path| {
+            .filter_map(|row| {
+                let status = &row.status.panes[pane];
+                // A synthesized path can stat successfully even when it belongs
+                // to a different scanner group than this row.
+                if !status.exists || status.is_dir != row.is_dir {
+                    return None;
+                }
+                let path = &row.paths[pane];
                 targets
                     .iter()
                     .any(|(_, row)| path.starts_with(&row.paths[pane]))
+                    .then(|| {
+                        let kind = if status.symlink_target.is_some() {
+                            VisibleKind::Symlink
+                        } else if row.is_dir {
+                            VisibleKind::Directory
+                        } else {
+                            VisibleKind::File
+                        };
+                        (path.clone(), kind)
+                    })
             })
-            .cloned()
             .collect()
     }
 
@@ -1428,12 +1460,15 @@ impl DirDiff {
         id: u64,
         result: Option<delete_warning::Checked>,
     ) -> Task<Message> {
-        use delete_warning::{Checked, Phase};
+        use delete_warning::{Checked, Phase, ZeroImpact};
         let Some(warning) = self
             .delete_warning
             .as_mut()
-            .filter(|warning| warning.id == id && matches!(warning.phase, Phase::Checking(_)))
+            .filter(|warning| warning.id == id)
         else {
+            return Task::none();
+        };
+        let Phase::Checking(check) = &warning.phase else {
             return Task::none();
         };
         let Some(Checked { impact, identities }) =
@@ -1441,12 +1476,21 @@ impl DirDiff {
         else {
             return self.reject_delete_warning();
         };
-        for (op, identity) in warning.ops.iter_mut().zip(identities) {
-            if let Op::Delete { expected, .. } = op {
+        let needs_warning = impact.needs_warning();
+        for (target, (op, identity)) in warning.ops.iter_mut().zip(identities).enumerate() {
+            if let Op::Delete {
+                expected,
+                zero_impact,
+                ..
+            } = op
+            {
                 *expected = Some(identity);
+                if !needs_warning {
+                    *zero_impact = Some(ZeroImpact::new(check, target));
+                }
             }
         }
-        if impact.needs_warning() {
+        if needs_warning {
             warning.phase = Phase::Confirming(impact);
             Task::none()
         } else {
@@ -1645,21 +1689,10 @@ impl DirDiff {
                     });
                 }
             }
-            Some(Dialog::DeletePermanently { op, .. }) => {
-                if yes
-                    && let Op::Delete {
-                        node,
-                        path,
-                        expected,
-                        ..
-                    } = op
-                {
-                    self.ops.push_front(Op::Delete {
-                        node,
-                        path,
-                        permanently: true,
-                        expected,
-                    });
+            Some(Dialog::DeletePermanently { mut op, .. }) => {
+                if yes && let Op::Delete { permanently, .. } = &mut op {
+                    *permanently = true;
+                    self.ops.push_front(op);
                 } else {
                     self.ops.retain(|op| !matches!(op, Op::Delete { .. }));
                 }
@@ -3263,7 +3296,7 @@ fn execute(op: Op, other_paths: &[PathBuf]) -> OpResult {
             permanently,
             ..
         } => {
-            let result = if !op.target_unchanged() {
+            let result = if !op.deletion_allowed() {
                 Err(delete_warning::targets_changed())
             } else if permanently {
                 meld_files::delete_permanently(path).map_err(|e| e.to_string())
@@ -3653,6 +3686,7 @@ mod tests {
             path: path.into(),
             permanently: false,
             expected: None,
+            zero_impact: None,
         };
         tab.dialog = Some(Dialog::DeletePermanently {
             op: delete("left/file"),
@@ -3850,6 +3884,7 @@ mod tests {
                 path: b.join("f"),
                 permanently: true,
                 expected: None,
+                zero_impact: None,
             },
             &[a.join("f")],
         );
@@ -4485,6 +4520,117 @@ mod tests {
             delete_after_probe(&mut tab, &mut shared);
             view.labels(&tab, &shared).required(&warning_text(2));
             assert_trash_paths(&tab, &[]);
+        }
+
+        #[test]
+        fn delete_warning_ignores_synthesized_visibility_from_an_opposite_pane_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let roots: Vec<_> = ["left", "middle", "right"]
+                .map(|name| dir.path().join(name))
+                .into();
+            std::fs::create_dir_all(roots[0].join("box/hidden")).unwrap();
+            std::fs::create_dir_all(roots[1].join("box")).unwrap();
+            std::fs::write(roots[1].join("box/HIDDEN"), "file").unwrap();
+            std::fs::create_dir_all(roots[2].join("box/HIDDEN")).unwrap();
+            let mut shared = Shared::for_test();
+            let (mut tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
+            tab.op_running = true;
+            tab.ignore_case = true;
+            tab.exclusions = vec![exclusion_key(&["box", "hidden"])];
+            tab.rebuild_comparison(&shared.settings);
+            dispatch(&mut tab, &mut shared, Message::Refresh);
+            finish_scan(&mut tab);
+
+            let collision = row_of(&tab, &["box", "HIDDEN"]);
+            let row = tab.tree.row(collision).unwrap();
+            assert!(!row.is_dir);
+            assert_eq!(row.paths[2], tab.roots[2].join("box/HIDDEN"));
+            assert!(row.status.panes[2].exists && row.status.panes[2].is_dir);
+            select(&mut tab, &mut shared, &["box"], 2);
+            delete_after_probe(&mut tab, &mut shared);
+            assert_eq!(
+                tab.delete_warning
+                    .as_ref()
+                    .and_then(delete_warning::Warning::impact),
+                Some(delete_warning::Impact {
+                    count: 1,
+                    possible: false
+                }),
+            );
+            assert_trash_paths(&tab, &[]);
+        }
+
+        #[test]
+        fn delete_warning_rechecks_zero_impact_before_queued_trash() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tab, mut shared) = delete_warning_fixture(
+                dir.path(),
+                [&["box/sub/visible"], &[]],
+                &[&["box", "sub", "hidden"]],
+                false,
+            );
+            let parent = row_of(&tab, &["box"]);
+            if !tab.tree.node(parent).expanded {
+                dispatch(&mut tab, &mut shared, Message::ToggleExpand(parent));
+            }
+            select(&mut tab, &mut shared, &["box"], 0);
+            modifiers(&mut tab, &mut shared, Modifiers::COMMAND);
+            select(&mut tab, &mut shared, &["box", "sub"], 0);
+            modifiers(&mut tab, &mut shared, Modifiers::empty());
+            delete_after_probe(&mut tab, &mut shared);
+            let path = tab.roots[0].join("box");
+            let sub = path.join("sub");
+            assert_trash_paths(&tab, &[sub.clone(), path]);
+            let earlier = tab.ops.pop_front().unwrap();
+            assert!(earlier.deletion_allowed());
+            let queued = tab.ops.front().unwrap();
+            assert!(queued.deletion_allowed());
+
+            // Model the earlier descendant leaving without running a delete.
+            std::fs::rename(&sub, dir.path().join("moved")).unwrap();
+            assert!(queued.deletion_allowed());
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("hidden"), "returned while queued").unwrap();
+            assert!(queued.target_unchanged());
+            assert!(!queued.deletion_allowed());
+        }
+
+        #[test]
+        fn delete_warning_rechecks_zero_impact_after_permanent_confirmation() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tab, mut shared) = delete_warning_fixture(
+                dir.path(),
+                [&[], &["box/visible"]],
+                &[&["box", "hidden"]],
+                false,
+            );
+            let path = tab.roots[1].join("box");
+            select(&mut tab, &mut shared, &["box"], 1);
+            delete_after_probe(&mut tab, &mut shared);
+            assert_trash_paths(&tab, std::slice::from_ref(&path));
+            let trash = tab.ops.pop_front().unwrap();
+            assert!(trash.deletion_allowed());
+
+            // Inject the fallback without calling trash or permanent deletion.
+            let fallback = Message::OpFinished(tab.model_gen, OpResult::NeedsConfirmation(trash));
+            assert_eq!(dispatch(&mut tab, &mut shared, fallback), 0);
+            assert!(matches!(tab.dialog, Some(Dialog::DeletePermanently { .. })));
+            std::fs::write(path.join("hidden"), "returned during confirmation").unwrap();
+            tab.op_running = true;
+            assert_eq!(
+                dispatch(&mut tab, &mut shared, Message::DialogAnswer(true)),
+                0
+            );
+            let queued = tab.ops.front().unwrap();
+            assert!(matches!(
+                queued,
+                Op::Delete {
+                    permanently: true,
+                    ..
+                }
+            ));
+            assert!(queued.target_unchanged());
+            assert!(!queued.deletion_allowed());
         }
 
         #[test]

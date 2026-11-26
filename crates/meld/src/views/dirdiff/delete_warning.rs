@@ -1,6 +1,6 @@
 //! Pre-trash confirmation for a selection that covers hidden entries.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
@@ -32,12 +32,38 @@ impl Identity {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct Check {
     pub excluded: Vec<Vec<String>>,
     pub targets: Vec<(Vec<String>, Vec<PathBuf>)>,
     pub pane: usize,
     pub comparison: FolderComparison,
-    pub visible: HashSet<PathBuf>,
+    pub visible: HashMap<PathBuf, VisibleKind>,
+}
+
+/// The evidence to recheck before using an unconfirmed zero-impact decision.
+#[derive(Debug, Clone)]
+pub struct ZeroImpact {
+    check: Arc<Check>,
+    target: usize,
+}
+
+impl ZeroImpact {
+    pub(super) fn new(check: &Arc<Check>, target: usize) -> Self {
+        Self {
+            check: Arc::clone(check),
+            target,
+        }
+    }
+
+    pub(super) fn still_clear(&self) -> bool {
+        // Earlier targets may already be gone. Check the current target's full
+        // subtree, including paths that were independently selected earlier.
+        !self
+            .check
+            .impact(std::slice::from_ref(&self.check.targets[self.target]))
+            .needs_warning()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,16 +80,20 @@ impl Check {
             .iter()
             .map(|(_, paths)| Identity::read(&paths[self.pane]))
             .collect::<Option<_>>()?;
-        let impact = assess(
+        let impact = self.impact(&self.targets);
+        Some(Checked { impact, identities })
+    }
+
+    fn impact(&self, targets: &[(Vec<String>, Vec<PathBuf>)]) -> Impact {
+        assess(
             &self.excluded,
-            self.targets
+            targets
                 .iter()
                 .map(|(key, paths)| (key.as_slice(), paths.as_slice())),
             self.pane,
             &self.comparison,
             &self.visible,
-        );
-        Some(Checked { impact, identities })
+        )
     }
 }
 
@@ -169,6 +199,28 @@ enum Presence {
     Exact,
 }
 
+/// A modeled entry can rule out a hidden match only for the same kind on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisibleKind {
+    Directory,
+    File,
+    Symlink,
+}
+
+impl VisibleKind {
+    fn from_file_type(kind: fs::FileType) -> Option<Self> {
+        if kind.is_dir() {
+            Some(Self::Directory)
+        } else if kind.is_file() {
+            Some(Self::File)
+        } else if kind.is_symlink() {
+            Some(Self::Symlink)
+        } else {
+            None
+        }
+    }
+}
+
 /// Check distinct stored keys below the targets. Other panes provide spelling
 /// evidence, but cannot rule out contents still hidden in the displayed model.
 pub(super) fn assess<'a>(
@@ -176,7 +228,7 @@ pub(super) fn assess<'a>(
     targets: impl IntoIterator<Item = (&'a [String], &'a [PathBuf])>,
     pane: usize,
     comparison: &FolderComparison,
-    visible: &HashSet<PathBuf>,
+    visible: &HashMap<PathBuf, VisibleKind>,
 ) -> Impact {
     let mut probe = Probe {
         comparison,
@@ -298,7 +350,7 @@ impl Listing {
 
 struct Probe<'a> {
     comparison: &'a FolderComparison,
-    visible: &'a HashSet<PathBuf>,
+    visible: &'a HashMap<PathBuf, VisibleKind>,
     directories: HashMap<PathBuf, Listing>,
 }
 
@@ -338,9 +390,17 @@ impl Probe<'_> {
         rest: &[String],
     ) -> Presence {
         let leaf = rest.is_empty();
-        if leaf && self.visible.contains(&entry.path)
-            || !leaf && entry.file_type.is_some_and(|kind| !kind.is_dir())
-        {
+        if leaf {
+            if let Some(&visible) = self.visible.get(&entry.path) {
+                match entry.file_type {
+                    Some(kind) if VisibleKind::from_file_type(kind) == Some(visible) => {
+                        return Presence::Absent;
+                    }
+                    None => return Presence::Possible,
+                    _ => {}
+                }
+            }
+        } else if entry.file_type.is_some_and(|kind| !kind.is_dir()) {
             return Presence::Absent;
         }
         let descend = |probe: &mut Self, exact: bool, peers: &[Peer]| {
@@ -463,9 +523,9 @@ mod tests {
             }
             for pane in 0..paths.len() {
                 let visible = if fixture == "replacement" {
-                    HashSet::from([paths[pane].join("TOKEN.dat")])
+                    HashMap::from([(paths[pane].join("TOKEN.dat"), VisibleKind::File)])
                 } else {
-                    HashSet::new()
+                    HashMap::new()
                 };
                 assert_eq!(
                     assess(
