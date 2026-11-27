@@ -5958,6 +5958,95 @@ mod tests {
         }
     }
 
+    fn mixed_kind_rows_fixture(dir: &Path) -> (DirDiff, Shared, PathBuf, PathBuf) {
+        let roots = vec![dir.join("left"), dir.join("right")];
+        let folder = roots[0].join("pack");
+        let file = roots[1].join("pack");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(&roots[1]).unwrap();
+        std::fs::write(folder.join("hidden.txt"), "directory contents").unwrap();
+        std::fs::write(&file, "file in the other pane").unwrap();
+        std::fs::write(roots[1].join("keep.txt"), "unrelated file").unwrap();
+        let mut shared = Shared::for_test();
+        let (mut tab, _scan) = DirDiff::new(roots, Vec::new(), false, &mut shared);
+        finish_scan(&mut tab);
+        (tab, shared, folder, file)
+    }
+
+    #[test]
+    fn mixed_kind_rows_remain_separate_without_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tab, _, folder, file) = mixed_kind_rows_fixture(dir.path());
+        let rows: Vec<_> = tab
+            .visible_ids
+            .iter()
+            .filter_map(|&id| tab.tree.row(id))
+            .filter(|row| row.paths[0] == folder && row.paths[1] == file)
+            .map(|row| row.is_dir)
+            .collect();
+        assert_eq!(rows, [true, false]);
+    }
+
+    #[test]
+    fn mixed_kind_exclusion_cannot_queue_the_hidden_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, mut shared, folder, file) = mixed_kind_rows_fixture(dir.path());
+        let folder_id = tab
+            .visible_ids
+            .iter()
+            .copied()
+            .find(|&id| {
+                tab.tree
+                    .row(id)
+                    .is_some_and(|row| row.is_dir && row.paths[0] == folder)
+            })
+            .expect("the directory row is visible before exclusion");
+        tab.sel.pane = 0;
+        tab.sel.set(folder_id);
+        let mut events = Vec::new();
+        let _scan = tab.update(Message::Exclude, &mut shared, &mut events);
+        finish_scan(&mut tab);
+        assert_eq!(tab.exclusions, [vec![String::from("pack")]]);
+        assert!(tab.stale_exclusions.is_empty());
+        assert!(tab.search_names().contains(&"keep.txt".into()));
+
+        let remaining: Vec<_> = tab
+            .visible_ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                tab.tree
+                    .row(id)
+                    .is_some_and(|row| row.paths[0] == folder || row.paths[1] == file)
+            })
+            .collect();
+        // Keep the runner held even if a remaining row queues a delete.
+        tab.op_running = true;
+        for &id in &remaining {
+            tab.sel.set(id);
+            let task = tab.update(Message::Delete, &mut shared, &mut events);
+            assert_eq!(task.units(), 0);
+        }
+        assert!(tab.op_running);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("hidden.txt")).unwrap(),
+            "directory contents"
+        );
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "file in the other pane"
+        );
+        assert!(
+            tab.ops.is_empty(),
+            "an excluded directory must not be queued for deletion from the surviving file row"
+        );
+        assert!(tab.delete_warning.is_none());
+        assert!(
+            remaining.is_empty(),
+            "all rows with the excluded key must be hidden"
+        );
+    }
+
     #[test]
     fn browsing_a_pane_clears_the_tab_exclusions() {
         let dir = tempfile::tempdir().unwrap();

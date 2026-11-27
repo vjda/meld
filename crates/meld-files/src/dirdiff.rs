@@ -1090,16 +1090,14 @@ impl FolderComparison {
         let join = |names: &[String]| -> Vec<PathBuf> {
             roots.iter().zip(names).map(|(r, n)| r.join(n)).collect()
         };
-        // Exclusions name a row by its parent's key plus one name, so
-        // only exclusions one level below this folder can match here;
-        // what the level does not match is reported as stale
+        // Keep each matching key active across both the directory and file groups.
         let level = key.len();
-        let mut stale: Vec<Vec<String>> = self
+        let mut excluded_here: Vec<_> = self
             .options
             .excluded
             .iter()
             .filter(|e| e.len() == level + 1 && e[..level] == *key)
-            .cloned()
+            .map(|e| (e, false))
             .collect();
         let mut children = Vec::new();
         let mut filtered = Vec::new();
@@ -1112,10 +1110,10 @@ impl FolderComparison {
             if cancelled() {
                 return None;
             }
-            // The key uses the canonical, first-pane spelling, and an
-            // excluded folder is dropped here, so it is never descended
-            if let Some(position) = stale.iter().position(|e| e[level] == names[0]) {
-                stale.remove(position);
+            // Record presence without consuming the exclusion: another group can share this key.
+            if let Some((_, matched)) = excluded_here.iter_mut().find(|(e, _)| e[level] == names[0])
+            {
+                *matched = true;
                 continue;
             }
             let paths = join(&names);
@@ -1134,14 +1132,16 @@ impl FolderComparison {
                 status,
             });
         }
-        // An entry that only a filter or a policy skipped still exists, so
-        // an exclusion of its name is not stale
-        stale.retain(|key| !skipped.iter().any(|name| name == &key[level]));
-        // A failed or partial listing leaves its children unknown, so no
-        // key one name below this level can be decided stale
-        if partial {
-            stale.clear();
-        }
+        // A partial listing cannot prove absence. Filtered or skipped entries still exist.
+        let stale = if partial {
+            Vec::new()
+        } else {
+            excluded_here
+                .into_iter()
+                .filter(|(e, matched)| !matched && !skipped.iter().any(|name| name == &e[level]))
+                .map(|(e, _)| e.clone())
+                .collect()
+        };
 
         let outcome = if !children.is_empty() {
             ScanOutcome::Entries
