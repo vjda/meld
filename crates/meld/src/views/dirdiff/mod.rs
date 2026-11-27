@@ -1994,6 +1994,13 @@ impl DirDiff {
                     self.popup = Some(Popup::Exclusions);
                 }
             }
+            Message::RestoreExclusion(_)
+            | Message::RestoreAllExclusions
+            | Message::UndoExclusion
+                if self.has_pending_file_operations() =>
+            {
+                return Task::none();
+            }
             Message::RestoreExclusion(key) => {
                 if self.exclusions.contains(&key) {
                     return self.restore_rows(&[key], &shared.settings);
@@ -2641,16 +2648,19 @@ impl DirDiff {
             content.push(headers).push(lower)
         } else {
             let open = self.popup == Some(Popup::Exclusions) && !self.has_modal();
+            let can_change_exclusions = !self.has_pending_file_operations();
             content
                 .push(exclusion_panel::bar(
                     self.exclusions.len(),
                     self.exclusion_undo.as_ref().map(|undo| undo.added),
+                    can_change_exclusions,
                 ))
                 .push(exclusion_panel::below_bar(
                     column![headers, lower],
                     &self.exclusions,
                     &self.stale_exclusions,
                     open,
+                    can_change_exclusions,
                 ))
         };
 
@@ -4349,6 +4359,16 @@ mod tests {
             }
 
             fn click_message(&self, tab: &DirDiff, shared: &Shared, point: Point) -> Message {
+                let mut messages = self.click_messages(tab, shared, point);
+                assert_eq!(
+                    messages.len(),
+                    1,
+                    "click must publish one message: {messages:?}"
+                );
+                messages.pop().unwrap()
+            }
+
+            fn click_messages(&self, tab: &DirDiff, shared: &Shared, point: Point) -> Vec<Message> {
                 let mut messages = Vec::new();
                 self.frame(tab, shared, |widget, tree, layout| {
                     for event in [
@@ -4367,12 +4387,7 @@ mod tests {
                         );
                     }
                 });
-                assert_eq!(
-                    messages.len(),
-                    1,
-                    "click must publish one message: {messages:?}"
-                );
-                messages.pop().unwrap()
+                messages
             }
         }
 
@@ -4688,6 +4703,202 @@ mod tests {
                     b"keep on disk"
                 );
             }
+        }
+
+        fn tab_with_undo(dir: &Path) -> (DirDiff, Shared) {
+            let (mut tab, mut shared) = delete_warning_fixture(
+                dir,
+                [&["box/hidden", "keep", "noise"], &[]],
+                &[&["box", "hidden"]],
+                false,
+            );
+            tab.op_running = false; // The delete fixture starts with the runner held.
+            tab.sel.set(row_of(&tab, &["noise"]));
+            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
+            finish_scan(&mut tab);
+            (tab, shared)
+        }
+
+        fn assert_pending_action_blocked(
+            tab: &mut DirDiff,
+            shared: &mut Shared,
+            action: Message,
+            clicks: Vec<Message>,
+        ) {
+            let generation = tab.model_gen;
+            let next_job = tab.next_job;
+            let keys = tab.exclusions.clone();
+            let offer = |tab: &DirDiff| {
+                tab.exclusion_undo
+                    .as_ref()
+                    .map(|undo| (undo.added, undo.previous.clone()))
+            };
+            let undo = offer(tab);
+            let queued = tab.ops.len();
+            let running = tab.op_running;
+            let units = dispatch(tab, shared, action.clone());
+            assert!(
+                clicks.is_empty() && units == 0,
+                "pending {action:?}: button published {clicks:?}; direct dispatch scheduled {units} task units"
+            );
+            assert_eq!(tab.model_gen, generation);
+            assert_eq!(tab.next_job, next_job);
+            assert!(!tab.busy());
+            assert_eq!(tab.exclusions, keys);
+            assert_eq!(offer(tab), undo);
+            assert_eq!(tab.ops.len(), queued);
+            assert_eq!(tab.op_running, running);
+            assert!(tab.popup == Some(Popup::Exclusions));
+        }
+
+        #[test]
+        fn t10_restore_one_blocks_for_queued_work_without_blocking_another_tab() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            let node = row_of(&tab, &["keep"]);
+            tab.sel.set(node);
+            tab.op_running = true; // Stage operations without starting a worker.
+            assert_eq!(dispatch(&mut tab, &mut shared, Message::Copy(1)), 0);
+            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
+            tab.op_running = false; // Isolate the queued work.
+
+            let view = View::new();
+            let manage = view.labels(&tab, &shared).required("Manage");
+            assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
+            let labels = view.labels(&tab, &shared);
+            let restore = labels.required("Restore");
+            let clicks = view.click_messages(&tab, &shared, restore.center());
+            assert_pending_action_blocked(
+                &mut tab,
+                &mut shared,
+                Message::RestoreExclusion(exclusion_key(&["box", "hidden"])),
+                clicks,
+            );
+            let queued: Vec<_> = tab.ops.iter().collect();
+            assert!(matches!(
+                queued.as_slice(),
+                [Op::Copy { node: copied, replace: false, .. }, Op::Delete { node: deleted, permanently: false, .. }]
+                    if *copied == node && *deleted == node
+            ));
+
+            let (mut other, _) = DirDiff::new(tab.roots.clone(), Vec::new(), false, &mut shared);
+            finish_scan(&mut other);
+            other.sel.set(row_of(&other, &["noise"]));
+            assert_eq!(dispatch(&mut other, &mut shared, Message::Exclude), 1);
+            finish_scan(&mut other);
+            let manage = view.labels(&other, &shared).required("Manage");
+            assert_eq!(view.click(&mut other, &mut shared, manage.center()), 0);
+            let restore = view.labels(&other, &shared).required("Restore");
+            assert_eq!(view.click(&mut other, &mut shared, restore.center()), 1);
+            assert!(other.exclusions.is_empty());
+            assert!(other.exclusion_undo.is_none());
+            assert!(other.popup.is_none());
+            assert_eq!(tab.exclusions.len(), 2);
+            assert_eq!(tab.ops.len(), 2);
+        }
+
+        #[test]
+        fn t10_restore_all_blocks_for_a_delete_probe_and_confirmation() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            let node = row_of(&tab, &["box"]);
+            tab.sel.set(node);
+            tab.op_running = true;
+            // Leave the probe pending without running it or admitting the delete.
+            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 1);
+            tab.op_running = false;
+            assert!(tab.ops.is_empty());
+            let id = tab.delete_warning.as_ref().unwrap().id;
+
+            let view = View::new();
+            let manage = view.labels(&tab, &shared).required("Manage");
+            assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
+            let restore = view.labels(&tab, &shared).required("Restore all");
+            let clicks = view.click_messages(&tab, &shared, restore.center());
+            assert_pending_action_blocked(
+                &mut tab,
+                &mut shared,
+                Message::RestoreAllExclusions,
+                clicks,
+            );
+            assert!(matches!(
+                tab.delete_warning.as_ref(),
+                Some(warning) if warning.id == id && matches!(warning.phase, delete_warning::Phase::Checking(_))
+            ));
+            assert_eq!(
+                dispatch(
+                    &mut tab,
+                    &mut shared,
+                    Message::DeleteWarningAnswer(id, false)
+                ),
+                0
+            );
+
+            tab.op_running = true;
+            let confirmation = Message::OpFinished(
+                tab.model_gen,
+                OpResult::NeedsConfirmation(Op::Delete {
+                    node,
+                    path: tab.roots[0].join("box"),
+                    permanently: false,
+                    expected: None,
+                    zero_impact: None,
+                }),
+            );
+            assert_eq!(dispatch(&mut tab, &mut shared, confirmation), 0);
+            assert_pending_action_blocked(
+                &mut tab,
+                &mut shared,
+                Message::RestoreAllExclusions,
+                Vec::new(), // The existing modal covers the popover.
+            );
+            assert!(matches!(tab.dialog, Some(Dialog::DeletePermanently { .. })));
+            let next_job = tab.next_job;
+            assert_eq!(
+                dispatch(&mut tab, &mut shared, Message::DialogAnswer(false)),
+                0
+            );
+            assert_eq!(tab.next_job, next_job);
+            assert_eq!(tab.exclusions.len(), 2);
+            let restore = view.labels(&tab, &shared).required("Restore all");
+            assert_eq!(view.click(&mut tab, &mut shared, restore.center()), 1);
+            assert_eq!(tab.next_job, next_job + 1);
+            assert!(tab.exclusions.is_empty());
+            assert!(tab.exclusion_undo.is_none());
+            assert!(tab.popup.is_none());
+        }
+
+        #[test]
+        fn t10_undo_blocks_until_the_active_operation_finishes() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            tab.op_running = true;
+            assert!(tab.ops.is_empty());
+            let view = View::new();
+            let manage = view.labels(&tab, &shared).required("Manage");
+            assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
+            let undo = view.labels(&tab, &shared).required("Undo");
+            let clicks = view.click_messages(&tab, &shared, undo.center());
+            assert_pending_action_blocked(&mut tab, &mut shared, Message::UndoExclusion, clicks);
+
+            let next_job = tab.next_job;
+            let done = Message::OpFinished(
+                tab.model_gen,
+                OpResult::Copied {
+                    node: row_of(&tab, &["keep"]),
+                    outcome: CopyOutcome::Nothing,
+                },
+            );
+            assert_eq!(dispatch(&mut tab, &mut shared, done), 0);
+            assert_eq!(tab.next_job, next_job);
+            assert_eq!(tab.exclusions.len(), 2);
+
+            let undo = view.labels(&tab, &shared).required("Undo");
+            assert_eq!(view.click(&mut tab, &mut shared, undo.center()), 1);
+            assert_eq!(tab.next_job, next_job + 1);
+            assert_eq!(tab.exclusions, [exclusion_key(&["box", "hidden"])]);
+            assert!(tab.exclusion_undo.is_none());
+            assert!(tab.popup == Some(Popup::Exclusions));
         }
 
         fn delete_warning_fixture(

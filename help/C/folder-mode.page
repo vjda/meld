@@ -83,7 +83,9 @@ it is available.
 <p>
 Exclusions do not change the files on disk or your filter preferences.
 They apply only to this tab. Refresh keeps them. Closing the tab discards them.
-Wait for pending copy or delete operations in this tab before excluding more rows.
+While copy or delete work is pending in this tab, Meld disables
+<gui>Exclude from this comparison</gui>, <gui>Restore</gui>,
+<gui>Restore all</gui>, and <gui>Undo</gui>.
 </p>
 </section>
 

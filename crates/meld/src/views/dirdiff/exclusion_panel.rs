@@ -8,7 +8,11 @@ use iced::{Element, Length};
 use super::Message;
 use crate::ui;
 
-pub(super) fn bar(count: usize, added: Option<usize>) -> Element<'static, Message> {
+pub(super) fn bar(
+    count: usize,
+    added: Option<usize>,
+    can_change: bool,
+) -> Element<'static, Message> {
     let mut bar = row![
         text(tr!("{count} exclusions in this comparison", count = count))
             .size(14)
@@ -19,7 +23,10 @@ pub(super) fn bar(count: usize, added: Option<usize>) -> Element<'static, Messag
     if let Some(added) = added {
         bar = bar
             .push(text(tr!("{count} exclusions added ·", count = added)).size(14))
-            .push(ui::text_button(tr!("Undo"), Some(Message::UndoExclusion)));
+            .push(ui::text_button(
+                tr!("Undo"),
+                can_change.then_some(Message::UndoExclusion),
+            ));
     }
     let manage = ui::text_button(tr!("Manage"), Some(Message::ToggleExclusions));
     container(bar.push(manage))
@@ -35,10 +42,11 @@ pub(super) fn below_bar<'a>(
     excluded: &[Vec<String>],
     stale: &[Vec<String>],
     open: bool,
+    can_change: bool,
 ) -> Element<'a, Message> {
     let mut layers = stack![base.into()];
     if open {
-        let panel = panel(excluded, stale);
+        let panel = panel(excluded, stale, can_change);
         let layer = container(opaque(panel))
             .padding([4, 12])
             .width(Length::Fill)
@@ -53,7 +61,11 @@ pub(super) fn below_bar<'a>(
     layers.into()
 }
 
-fn panel(excluded: &[Vec<String>], stale: &[Vec<String>]) -> Element<'static, Message> {
+fn panel(
+    excluded: &[Vec<String>],
+    stale: &[Vec<String>],
+    can_change: bool,
+) -> Element<'static, Message> {
     let stale: HashSet<_> = stale.iter().map(Vec::as_slice).collect();
     let mut entries = column![].spacing(4).width(Length::Fill);
     for key in excluded {
@@ -65,7 +77,10 @@ fn panel(excluded: &[Vec<String>], stale: &[Vec<String>]) -> Element<'static, Me
         entries = entries.push(
             row![
                 path,
-                ui::text_button(tr!("Restore"), Some(Message::RestoreExclusion(key.clone()))),
+                ui::text_button(
+                    tr!("Restore"),
+                    can_change.then(|| Message::RestoreExclusion(key.clone())),
+                ),
             ]
             .spacing(8)
             .align_y(iced::Center),
@@ -80,7 +95,10 @@ fn panel(excluded: &[Vec<String>], stale: &[Vec<String>]) -> Element<'static, Me
             // Reserve space for the title and footer before sizing the scrollable list.
             container(scrollable(entries).height(Length::Fill)).max_height(320),
             ui::separator(false),
-            ui::text_button(tr!("Restore all"), Some(Message::RestoreAllExclusions)),
+            ui::text_button(
+                tr!("Restore all"),
+                can_change.then_some(Message::RestoreAllExclusions),
+            ),
         ]
         .spacing(8),
     )
