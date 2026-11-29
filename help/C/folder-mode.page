@@ -81,16 +81,16 @@ every pane of this tab. Excluding a folder also hides its contents.
 <p>
 To show excluded rows again, choose <gui>Manage</gui> on the exclusions
 bar. Choose <gui>Restore</gui> for one entry or <gui>Restore all</gui>
-for every entry. To reverse the last batch, choose <gui>Undo</gui> while
-it is available.
+for every entry.
 </p>
 
 <p>
 Exclusions do not change the files on disk or your filter preferences.
-They apply only to this tab. Refresh keeps them. Closing the tab discards them.
+They apply only to this tab. Refresh keeps them. Changing a folder or
+closing the tab discards them.
 While copy or delete work is pending in this tab, Meld disables
-<gui>Exclude from this comparison</gui>, <gui>Restore</gui>,
-<gui>Restore all</gui>, and <gui>Undo</gui>.
+<gui>Exclude from this comparison</gui>, <gui>Restore</gui>, and
+<gui>Restore all</gui>.
 </p>
 </section>
 

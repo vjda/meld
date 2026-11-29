@@ -389,14 +389,6 @@ fn spanish_temporary_exclusions_render_approved_copy() {
             "{count} exclusions in this comparison",
             "{count} exclusiones en esta comparación",
         ),
-        (
-            "{count} exclusions added ·",
-            "{count} exclusiones añadidas ·",
-        ),
-        (
-            "Identical except for {count} exclusions from this comparison",
-            "Iguales salvo {count} exclusiones de esta comparación",
-        ),
     ] {
         for count in [1, 12] {
             assert_eq!(
@@ -414,7 +406,10 @@ fn spanish_temporary_exclusions_render_approved_copy() {
         ),
         ("Restore", "Restaurar"),
         ("Restore all", "Restaurar todas"),
-        ("Undo", "Deshacer"),
+        (
+            "No differences found among visible items",
+            "No se encontraron diferencias entre los elementos visibles",
+        ),
     ] {
         assert_eq!(
             es.lookup("", source),
@@ -422,10 +417,6 @@ fn spanish_temporary_exclusions_render_approved_copy() {
             "Spanish rendering of {source:?}"
         );
     }
-    assert_eq!(
-        es.lookup("shortcut window", "Exclude from this comparison"),
-        "Excluir de esta comparación"
-    );
 }
 
 #[test]

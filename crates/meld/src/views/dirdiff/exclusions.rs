@@ -47,16 +47,9 @@ pub fn restore(excluded: &mut Vec<Vec<String>>, key: &[String]) {
 /// folder already hides it (S4). The result never repeats a key, so its
 /// length is the number the entry shows (S1).
 pub fn top_level(keys: &[Vec<String>]) -> Vec<Vec<String>> {
-    let mut stored: Vec<Vec<String>> = Vec::new();
-    for key in keys.iter().filter(|key| !key.is_empty()) {
-        if stored
-            .iter()
-            .any(|kept| above(kept, key) || kept.as_slice() == key.as_slice())
-        {
-            continue;
-        }
-        stored.retain(|kept| !above(key, kept));
-        stored.push(key.to_vec());
+    let mut stored = Vec::new();
+    for key in keys {
+        absorb(&mut stored, key);
     }
     stored
 }
@@ -66,25 +59,6 @@ pub fn hides(excluded: &[Vec<String>], key: &[String]) -> bool {
     excluded
         .iter()
         .any(|stored| stored.as_slice() == key || above(stored, key))
-}
-
-/// The position of the nearest key `excluded` does not hide (S5)
-///
-/// For the row at `cursor` of `keys`, the first later key wins; when no
-/// later key is left, the last earlier key wins.
-pub fn nearest_visible(
-    keys: &[Vec<String>],
-    excluded: &[Vec<String>],
-    cursor: Option<usize>,
-) -> Option<usize> {
-    let after = cursor.map_or(0, |index| index + 1);
-    let forward = (after..keys.len()).find(|&index| !hides(excluded, &keys[index]));
-    let before = cursor.unwrap_or(keys.len()).min(keys.len());
-    forward.or_else(|| {
-        (0..before)
-            .rev()
-            .find(|&index| !hides(excluded, &keys[index]))
-    })
 }
 
 /// Whether `key` is a proper ancestor of `other`
@@ -210,35 +184,6 @@ mod tests {
         assert!(!hides(&excluded, &key(&["noise.log"])));
         assert!(!hides(&excluded, &key(&["skip2"])));
         assert!(!hides(&[], &key(&["skip"])));
-    }
-
-    #[test]
-    fn nearest_visible_skips_hidden_rows_then_falls_back() {
-        let keys = [
-            key(&["a"]),
-            key(&["skip"]),
-            key(&["skip", "deep"]),
-            key(&["b"]),
-        ];
-        let hidden = vec![key(&["skip"])];
-        assert_eq!(
-            nearest_visible(&keys, &hidden, Some(0)),
-            Some(3),
-            "the next visible row (S5)"
-        );
-        assert_eq!(
-            nearest_visible(&keys, &hidden, Some(1)),
-            Some(3),
-            "a hidden row is skipped (S5)"
-        );
-
-        let keys = [key(&["a"]), key(&["skip"]), key(&["skip", "deep"])];
-        assert_eq!(
-            nearest_visible(&keys, &hidden, Some(1)),
-            Some(0),
-            "the previous visible row when none follows (S5)"
-        );
-        assert_eq!(nearest_visible(&keys, &hidden, None), Some(0));
     }
 
     #[test]

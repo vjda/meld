@@ -6,28 +6,16 @@ use iced::{Element, Length};
 use super::Message;
 use crate::ui;
 
-pub(super) fn bar(
-    count: usize,
-    added: Option<usize>,
-    can_change: bool,
-) -> Element<'static, Message> {
-    let mut bar = row![
+pub(super) fn bar(count: usize) -> Element<'static, Message> {
+    let bar = row![
         text(tr!("{count} exclusions in this comparison", count = count))
             .size(14)
-            .width(Length::Fill)
+            .width(Length::Fill),
+        ui::text_button(tr!("Manage"), Some(Message::ToggleExclusions)),
     ]
     .spacing(8)
     .align_y(iced::Center);
-    if let Some(added) = added {
-        bar = bar
-            .push(text(tr!("{count} exclusions added ·", count = added)).size(14))
-            .push(ui::text_button(
-                tr!("Undo"),
-                can_change.then_some(Message::UndoExclusion),
-            ));
-    }
-    let manage = ui::text_button(tr!("Manage"), Some(Message::ToggleExclusions));
-    container(bar.push(manage))
+    container(bar)
         .padding([4, 12])
         .width(Length::Fill)
         .style(ui::header_bar)

@@ -217,7 +217,6 @@ pub enum Message {
     ToggleExclusions,
     RestoreExclusion(Vec<String>),
     RestoreAllExclusions,
-    UndoExclusion,
     ClosePopup,
     ToggleStatus(StatusKind),
     ToggleNameFilter(usize),
@@ -294,12 +293,6 @@ struct Restore {
     cursor: Option<Vec<String>>,
 }
 
-/// The last exclusion batch's offer, including the original key order (S11).
-struct ExclusionUndo {
-    previous: Vec<Vec<String>>,
-    added: usize,
-}
-
 pub struct DirDiff {
     roots: Vec<PathBuf>,
     labels: Vec<String>,
@@ -335,8 +328,6 @@ pub struct DirDiff {
     text_size: f32,
     last_click: Option<(usize, NodeId, Instant)>,
     marked: Option<(NodeId, usize)>,
-    /// A mark to restore by key when the next root scan finishes (S5).
-    pending_mark: Option<(Vec<String>, usize)>,
     restore: Option<Restore>,
     last_folder: Option<PathBuf>,
     search: Option<TreeSearch>,
@@ -347,7 +338,6 @@ pub struct DirDiff {
     next_archive: u64,
     /// Row keys hidden in every pane of this tab (S2, S4).
     exclusions: Vec<Vec<String>>,
-    exclusion_undo: Option<ExclusionUndo>,
 }
 
 fn filters_from(settings: &[FilterSetting], kind: FilterKind) -> Vec<FilterEntry> {
@@ -448,7 +438,6 @@ impl DirDiff {
             text_size: 13.0,
             last_click: None,
             marked: None,
-            pending_mark: None,
             restore: None,
             last_folder: None,
             search: None,
@@ -456,7 +445,6 @@ impl DirDiff {
             archives: (0..n).map(|_| None).collect(),
             next_archive: 1,
             exclusions: Vec::new(),
-            exclusion_undo: None,
         };
         tab.update_metrics(shared);
         tab.comparison = FolderComparison::new(
@@ -659,78 +647,28 @@ impl DirDiff {
             return Task::none();
         }
 
-        self.exclusion_undo = Some(ExclusionUndo {
-            previous: self.exclusions.clone(),
-            added: additions.len(),
-        });
         for key in &additions {
             exclusions::absorb(&mut self.exclusions, key);
         }
-
-        let visible_keys: Vec<Vec<String>> = self
-            .visible_ids
-            .iter()
-            .map(|&id| self.tree.key(id))
-            .collect();
-        let cursor = self.sel.cursor_index(&self.visible_ids);
-        if let Some(index) = exclusions::nearest_visible(&visible_keys, &self.exclusions, cursor) {
-            // The rescan restores this row's key (S5).
-            self.sel.set(self.visible_ids[index]);
-        }
-        if let Some((id, _)) = self.marked
-            && exclusions::hides(&self.exclusions, &self.tree.key(id))
-        {
-            self.marked = None;
-        }
         self.rebuild_comparison(settings);
-        self.rescan_keeping_mark()
+        self.start_scan(true)
     }
 
-    /// Restores the supplied stored keys, without offering Undo (S5, S11).
+    /// Restores only the stored keys and rescans the comparison.
     fn restore_rows(&mut self, keys: &[Vec<String>], settings: &Settings) -> Task<Message> {
         for key in keys {
             exclusions::restore(&mut self.exclusions, key);
         }
-        self.exclusion_undo = None;
-        self.rescan_after_restore(settings)
-    }
-
-    fn undo_exclusion(&mut self, settings: &Settings) -> Task<Message> {
-        let Some(undo) = self.exclusion_undo.take() else {
-            return Task::none();
-        };
-        self.exclusions = undo.previous;
-        self.rescan_after_restore(settings)
-    }
-
-    fn rescan_after_restore(&mut self, settings: &Settings) -> Task<Message> {
         if self.exclusions.is_empty() && self.popup == Some(Popup::Exclusions) {
             self.popup = None;
         }
         self.rebuild_comparison(settings);
-        // A restore or Undo can replace the scan that is still resolving the mark.
-        let pending_mark = self.pending_mark.take();
-        let task = self.rescan_keeping_mark();
-        if self.pending_mark.is_none() {
-            self.pending_mark = pending_mark;
-        }
-        task
-    }
-
-    /// Rescans once and restores the mark by key when the root scan
-    /// finishes, so a mark on a row that stays visible survives (S5).
-    fn rescan_keeping_mark(&mut self) -> Task<Message> {
-        // The key must be read before the rescan replaces the tree.
-        let mark = self.marked.map(|(id, pane)| (self.tree.key(id), pane));
-        let task = self.start_scan(true);
-        self.pending_mark = mark;
-        task
+        self.start_scan(true)
     }
 
     /// Drops the tab's exclusions: the folders it compared changed (S10).
     fn clear_exclusions(&mut self) {
         self.exclusions.clear();
-        self.exclusion_undo = None;
     }
 
     fn selected_keys(&self) -> Vec<Vec<String>> {
@@ -764,7 +702,6 @@ impl DirDiff {
         self.issues = ScanIssues::default();
         self.ops.clear();
         self.marked = None;
-        self.pending_mark = None;
         self.model_gen += 1;
         let pane = self.sel.pane.min(self.panes() - 1);
         self.sel = Selection::default();
@@ -902,15 +839,6 @@ impl DirDiff {
                 self.tree.expand_to(id);
                 self.sel.set(id);
             }
-        }
-        if let Some((key, pane)) = self.pending_mark.take()
-            && let Some(id) = self
-                .tree
-                .all_rows()
-                .into_iter()
-                .find(|&id| self.tree.key(id) == key)
-        {
-            self.marked = Some((id, pane));
         }
         if self.sel.cursor.is_none()
             && let Some(root) = self.tree.root()
@@ -1739,9 +1667,7 @@ impl DirDiff {
                     self.popup = Some(Popup::Exclusions);
                 }
             }
-            Message::RestoreExclusion(_)
-            | Message::RestoreAllExclusions
-            | Message::UndoExclusion
+            Message::RestoreExclusion(_) | Message::RestoreAllExclusions
                 if self.has_pending_file_operations() =>
             {
                 return Task::none();
@@ -1757,7 +1683,6 @@ impl DirDiff {
                     return self.restore_rows(&keys, &shared.settings);
                 }
             }
-            Message::UndoExclusion => return self.undo_exclusion(&shared.settings),
             Message::ClosePopup => self.popup = None,
             Message::ToggleStatus(kind) => {
                 // The status filters are a setting shared by every folder
@@ -1968,7 +1893,6 @@ impl DirDiff {
             Command::SwapPanes => self.update(Message::Swap, shared, events),
             Command::Refresh => self.update(Message::Refresh, shared, events),
             Command::Filter => self.update(Message::ToggleFilterMenu, shared, events),
-            Command::ExcludeFromComparison => self.update(Message::Exclude, shared, events),
             Command::Find => self.start_search(String::new()),
             Command::NextPane => {
                 self.change_focus_pane(1);
@@ -2167,7 +2091,7 @@ impl DirDiff {
             items.push(menu::Item::Separator);
             items.push(item(
                 &tr!("Exclude from this comparison ({count})", count = count),
-                Some("exclude-from-comparison"),
+                None,
                 (count > 0 && !self.has_pending_file_operations()).then_some(Message::Exclude),
             ));
         }
@@ -2264,12 +2188,10 @@ impl DirDiff {
         let mut content = column![].width(Length::Fill).height(Length::Fill);
 
         if let Some(note) = &self.banners.identical {
-            let headline = match self.exclusions.len() {
-                0 => tr!("Folders have no differences").to_string(),
-                count => tr!(
-                    "Identical except for {count} exclusions from this comparison",
-                    count = count
-                ),
+            let headline = if self.exclusions.is_empty() {
+                tr!("Folders have no differences")
+            } else {
+                tr!("No differences found among visible items")
             };
             content = content.push(ui::banner(
                 BannerKind::Info,
@@ -2376,11 +2298,7 @@ impl DirDiff {
             let open = self.popup == Some(Popup::Exclusions) && self.dialog.is_none();
             let can_change_exclusions = !self.has_pending_file_operations();
             content
-                .push(exclusion_panel::bar(
-                    self.exclusions.len(),
-                    self.exclusion_undo.as_ref().map(|undo| undo.added),
-                    can_change_exclusions,
-                ))
+                .push(exclusion_panel::bar(self.exclusions.len()))
                 .push(exclusion_panel::below_bar(
                     column![headers, lower],
                     &self.exclusions,
@@ -3217,7 +3135,6 @@ mod tests {
             text_size: 13.0,
             last_click: None,
             marked: None,
-            pending_mark: None,
             restore: None,
             last_folder: None,
             search: None,
@@ -3225,7 +3142,6 @@ mod tests {
             archives: vec![None, None],
             next_archive: 1,
             exclusions: Vec::new(),
-            exclusion_undo: None,
         };
         (tab, root, child)
     }
@@ -3791,29 +3707,6 @@ mod tests {
     }
 
     #[test]
-    fn the_exclude_command_runs_the_menu_action() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut shared = Shared::for_test();
-
-        let mut tab = exclusion_tab(dir.path(), &["noise.log"], None);
-        tab.sel.set(row_of(&tab, &["noise.log"]));
-        let mut events = Vec::new();
-        let _ = tab.command(Command::ExcludeFromComparison, &mut shared, &mut events);
-        assert_eq!(tab.exclusions, [exclusion_key(&["noise.log"])]);
-        assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
-
-        let mut other = exclusion_tab(dir.path(), &["noise.log"], None);
-        other.sel.set(row_of(&other, &["noise.log"]));
-        let mut events = Vec::new();
-        let _ = other.update(Message::Exclude, &mut shared, &mut events);
-        assert_eq!(
-            other.exclusions, tab.exclusions,
-            "the menu item and the command store the same keys (S1)"
-        );
-        assert_eq!(other.jobs.len(), 1, "one exclusion batch rescans once (S5)");
-    }
-
-    #[test]
     fn excluding_rows_stores_one_key_per_row_and_rescans_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut shared = Shared::for_test();
@@ -3840,58 +3733,23 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_moves_to_the_next_visible_row() {
+    fn t17_excluding_the_cursor_uses_the_normal_root_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let mut shared = Shared::for_test();
-        let mut tab = exclusion_tab(dir.path(), &["a", "b", "c"], None);
-        tab.sel.set(row_of(&tab, &["b"]));
+        let (mut tab, mut shared) = marked_tab(dir.path());
+        tab.sel.set(row_of(&tab, &["keep"]));
 
         let mut events = Vec::new();
         let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+        finish_scan(&mut tab);
         assert_eq!(
-            tab.restore.as_ref().and_then(|r| r.cursor.clone()),
-            Some(exclusion_key(&["c"])),
-            "the cursor moves to the next visible row (S5)"
+            tab.sel.cursor,
+            tab.tree.root(),
+            "use the normal scan fallback"
         );
     }
 
     #[test]
-    fn the_cursor_moves_to_the_previous_visible_row_when_none_follows() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut shared = Shared::for_test();
-        let mut tab = exclusion_tab(dir.path(), &["a", "b", "c"], None);
-        tab.sel.set(row_of(&tab, &["c"]));
-
-        let mut events = Vec::new();
-        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
-        assert_eq!(
-            tab.restore.as_ref().and_then(|r| r.cursor.clone()),
-            Some(exclusion_key(&["b"])),
-            "the cursor falls back to the previous visible row (S5)"
-        );
-    }
-
-    #[test]
-    fn excluding_a_marked_row_clears_the_mark() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut shared = Shared::for_test();
-        let mut tab = exclusion_tab(dir.path(), &["skip", "keep"], Some(("skip", "deep")));
-        let skip = row_of(&tab, &["skip"]);
-        tab.tree.set_expanded(skip, true);
-        tab.refresh_visible();
-        tab.marked = Some((row_of(&tab, &["skip", "deep"]), 0));
-        tab.sel.set(skip);
-
-        let mut events = Vec::new();
-        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
-        assert!(
-            tab.marked.is_none(),
-            "a mark below an excluded key is cleared (S5)"
-        );
-    }
-
-    #[test]
-    fn excluding_a_row_keeps_the_mark_of_a_visible_row() {
+    fn t17_excluding_a_row_uses_normal_mark_reset() {
         let dir = tempfile::tempdir().unwrap();
         let (mut tab, mut shared) = marked_tab(dir.path());
         let keep = row_of(&tab, &["keep"]);
@@ -3900,76 +3758,8 @@ mod tests {
 
         let mut events = Vec::new();
         let _ = tab.update(Message::Exclude, &mut shared, &mut events);
-        assert_eq!(
-            tab.pending_mark,
-            Some((exclusion_key(&["keep"]), 1)),
-            "the exclusion captures the surviving mark (S5)"
-        );
-
         finish_scan(&mut tab);
-        assert_eq!(
-            tab.marked,
-            Some((row_of(&tab, &["keep"]), 1)),
-            "a mark on a row that stays visible survives the rescan (S5)"
-        );
-        assert!(tab.pending_mark.is_none(), "the restore consumes the mark");
-    }
-
-    #[test]
-    fn a_refresh_still_clears_the_mark() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tab, mut shared) = marked_tab(dir.path());
-        tab.marked = Some((row_of(&tab, &["keep"]), 0));
-
-        let mut events = Vec::new();
-        let _ = tab.update(Message::Refresh, &mut shared, &mut events);
-        assert!(
-            tab.pending_mark.is_none(),
-            "a refresh restores no mark (S5)"
-        );
-
-        finish_scan(&mut tab);
-        assert!(tab.marked.is_none(), "a refresh clears the mark (S5)");
-    }
-
-    #[test]
-    fn a_mark_whose_key_vanished_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tab, _) = marked_tab(dir.path());
-        let _ = tab.start_scan(true);
-        tab.pending_mark = Some((exclusion_key(&["gone"]), 0));
-
-        finish_scan(&mut tab);
-        assert!(
-            tab.marked.is_none(),
-            "a mark whose row is gone is dropped (S5)"
-        );
-        assert!(
-            tab.pending_mark.is_none(),
-            "the dropped mark is consumed anyway (S5)"
-        );
-    }
-
-    #[test]
-    fn a_restore_keeps_the_mark_of_a_visible_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tab, shared) = marked_tab(dir.path());
-        tab.exclusions = vec![exclusion_key(&["skip"])];
-        tab.marked = Some((row_of(&tab, &["keep"]), 0));
-
-        let _ = tab.restore_rows(&[exclusion_key(&["skip"])], &shared.settings);
-        assert_eq!(
-            tab.pending_mark,
-            Some((exclusion_key(&["keep"]), 0)),
-            "a restore captures the surviving mark (S5)"
-        );
-
-        finish_scan(&mut tab);
-        assert_eq!(
-            tab.marked,
-            Some((row_of(&tab, &["keep"]), 0)),
-            "a mark on a row that stays visible survives the restore (S5)"
-        );
+        assert!(tab.marked.is_none(), "use the normal scan mark reset");
     }
 
     mod exclusion_panel_tests {
@@ -4007,14 +3797,6 @@ mod tests {
             fn required(&self, text: &str) -> Rectangle {
                 self.find(text)
                     .unwrap_or_else(|| panic!("missing view label: {text}"))
-            }
-
-            fn assert_right_pane_mark(&self, row: &str) {
-                let mark = self.required(MARK_GLYPH);
-                assert!(mark.x > SIZE.width / 2.0);
-                assert!(self.0.iter().any(|(text, bounds)| text == row
-                    && bounds.x > mark.x
-                    && (bounds.center_y() - mark.center_y()).abs() < 2.0));
             }
         }
 
@@ -4127,7 +3909,7 @@ mod tests {
         }
 
         #[test]
-        fn t6b_identical_banner_counts_all_stored_top_level_exclusions() {
+        fn t17_identical_banner_describes_visible_items_without_count() {
             let dir = tempfile::tempdir().unwrap();
             let (mut tab, mut shared) = marked_tab(dir.path());
             let view = View::new();
@@ -4151,14 +3933,14 @@ mod tests {
                     !labels
                         .0
                         .iter()
-                        .any(|(label, _)| label.starts_with("Identical except for"))
+                        .any(|(label, _)| label == "No differences found among visible items")
                 );
             }
             select(&mut tab, &mut shared, &["noise"], 0);
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
             finish_scan(&mut tab);
 
-            let headline = "Identical except for 2 exclusions from this comparison";
+            let headline = "No differences found among visible items";
             let note = IDENTICAL_NOTE_WITH_NAME_FILTERS;
             let labels = view.labels(&tab, &shared);
             labels.required(headline);
@@ -4173,25 +3955,6 @@ mod tests {
             assert!(labels.find(note).is_none());
             labels.required("2 exclusions in this comparison");
 
-            let absent = exclusion_key(&["noise"]);
-            for (pane, root) in tab.roots.iter().enumerate() {
-                std::fs::rename(
-                    root.join("noise"),
-                    dir.path().join(format!("moved-noise-{pane}")),
-                )
-                .unwrap();
-            }
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
-            finish_scan(&mut tab);
-            view.labels(&tab, &shared).required(headline);
-            assert_eq!(
-                dispatch(&mut tab, &mut shared, Message::RestoreExclusion(absent)),
-                1
-            );
-            finish_scan(&mut tab);
-            let remaining_headline = "Identical except for 1 exclusions from this comparison";
-            view.labels(&tab, &shared).required(remaining_headline);
-
             // A duplicate root still takes priority over the identical banner.
             tab.roots[1] = tab.roots[0].clone();
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
@@ -4201,7 +3964,7 @@ mod tests {
                 "Folder {} is being compared to itself",
                 tab.roots[0].display()
             ));
-            assert!(labels.find(remaining_headline).is_none());
+            assert!(labels.find(headline).is_none());
         }
 
         fn assert_exclude_message_blocked(tab: &mut DirDiff, shared: &mut Shared, key: &[&str]) {
@@ -4232,33 +3995,14 @@ mod tests {
         }
 
         #[test]
-        fn t6b_running_work_blocks_the_custom_binding_until_it_finishes() {
-            use crate::command::{Alternative, Chord};
-
+        fn running_work_blocks_exclude_until_it_finishes() {
             let dir = tempfile::tempdir().unwrap();
             let (mut tab, mut shared) = marked_tab(dir.path());
             select(&mut tab, &mut shared, &["noise"], 0);
             let (_, action) = exclude_item(&tab);
             assert!(matches!(action, Some(Message::Exclude)));
-            let key = Key::Named(Named::F6);
-            let resolve =
-                |bindings: &Bindings| bindings.resolve(Context::Folder, &key, Modifiers::empty());
-            assert!(resolve(&shared.shortcuts).is_none());
-            shared.shortcuts = shared
-                .shortcuts
-                .edited(
-                    "exclude-from-comparison",
-                    Some(vec![Alternative::Custom(Chord::parse("F6").unwrap())]),
-                )
-                .unwrap();
-            let command = resolve(&shared.shortcuts).unwrap();
-            assert_eq!(command, Command::ExcludeFromComparison);
-
             tab.op_running = true;
             let next_job = tab.next_job;
-            let mut events = Vec::new();
-            assert_eq!(tab.command(command, &mut shared, &mut events).units(), 0);
-            assert!(events.is_empty());
             assert_exclude_message_blocked(&mut tab, &mut shared, &["noise"]);
             assert!(tab.exclusions.is_empty());
             assert_eq!(tab.next_job, next_job);
@@ -4277,8 +4021,7 @@ mod tests {
             );
             assert_eq!(dispatch(&mut tab, &mut shared, done), 0);
             assert!(matches!(exclude_item(&tab).1, Some(Message::Exclude)));
-            assert_eq!(tab.command(command, &mut shared, &mut events).units(), 1);
-            assert!(events.is_empty());
+            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
             assert_eq!(tab.next_job, next_job + 1);
             finish_scan(&mut tab);
             assert!(!tab.search_names().contains(&"noise".into()));
@@ -4316,7 +4059,7 @@ mod tests {
             }
         }
 
-        fn tab_with_undo(dir: &Path) -> (DirDiff, Shared) {
+        fn tab_with_exclusions(dir: &Path) -> (DirDiff, Shared) {
             let roots = vec![dir.join("left"), dir.join("right")];
             std::fs::create_dir_all(roots[0].join("box")).unwrap();
             std::fs::create_dir(&roots[1]).unwrap();
@@ -4345,12 +4088,6 @@ mod tests {
             let generation = tab.model_gen;
             let next_job = tab.next_job;
             let keys = tab.exclusions.clone();
-            let offer = |tab: &DirDiff| {
-                tab.exclusion_undo
-                    .as_ref()
-                    .map(|undo| (undo.added, undo.previous.clone()))
-            };
-            let undo = offer(tab);
             let queued = tab.ops.len();
             let running = tab.op_running;
             let units = dispatch(tab, shared, action.clone());
@@ -4362,7 +4099,6 @@ mod tests {
             assert_eq!(tab.next_job, next_job);
             assert!(!tab.busy());
             assert_eq!(tab.exclusions, keys);
-            assert_eq!(offer(tab), undo);
             assert_eq!(tab.ops.len(), queued);
             assert_eq!(tab.op_running, running);
             assert!(tab.popup == Some(Popup::Exclusions));
@@ -4371,7 +4107,7 @@ mod tests {
         #[test]
         fn t10_restore_one_blocks_for_queued_work_without_blocking_another_tab() {
             let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            let (mut tab, mut shared) = tab_with_exclusions(dir.path());
             let node = row_of(&tab, &["keep"]);
             tab.sel.set(node);
             tab.op_running = true; // Stage operations without starting a worker.
@@ -4408,16 +4144,15 @@ mod tests {
             let restore = view.labels(&other, &shared).required("Restore");
             assert_eq!(view.click(&mut other, &mut shared, restore.center()), 1);
             assert!(other.exclusions.is_empty());
-            assert!(other.exclusion_undo.is_none());
             assert!(other.popup.is_none());
             assert_eq!(tab.exclusions.len(), 2);
             assert_eq!(tab.ops.len(), 2);
         }
 
         #[test]
-        fn t10_restore_and_undo_block_during_delete_confirmation() {
+        fn restore_actions_block_during_delete_confirmation() {
             let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            let (mut tab, mut shared) = tab_with_exclusions(dir.path());
             let node = row_of(&tab, &["box"]);
             tab.sel.set(node);
             tab.op_running = true;
@@ -4441,7 +4176,6 @@ mod tests {
             for action in [
                 Message::RestoreExclusion(exclusion_key(&["box", "hidden"])),
                 Message::RestoreAllExclusions,
-                Message::UndoExclusion,
             ] {
                 assert_pending_action_blocked(&mut tab, &mut shared, action, Vec::new());
             }
@@ -4456,22 +4190,26 @@ mod tests {
             assert_eq!(view.click(&mut tab, &mut shared, restore.center()), 1);
             assert_eq!(tab.next_job, next_job + 1);
             assert!(tab.exclusions.is_empty());
-            assert!(tab.exclusion_undo.is_none());
             assert!(tab.popup.is_none());
         }
 
         #[test]
-        fn t10_undo_blocks_until_the_active_operation_finishes() {
+        fn restore_all_waits_until_the_active_operation_finishes() {
             let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            let (mut tab, mut shared) = tab_with_exclusions(dir.path());
             tab.op_running = true;
             assert!(tab.ops.is_empty());
             let view = View::new();
             let manage = view.labels(&tab, &shared).required("Manage");
             assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
-            let undo = view.labels(&tab, &shared).required("Undo");
-            let clicks = view.click_messages(&tab, &shared, undo.center());
-            assert_pending_action_blocked(&mut tab, &mut shared, Message::UndoExclusion, clicks);
+            let restore_all = view.labels(&tab, &shared).required("Restore all");
+            let clicks = view.click_messages(&tab, &shared, restore_all.center());
+            assert_pending_action_blocked(
+                &mut tab,
+                &mut shared,
+                Message::RestoreAllExclusions,
+                clicks,
+            );
 
             let next_job = tab.next_job;
             let done = Message::OpFinished(
@@ -4485,12 +4223,11 @@ mod tests {
             assert_eq!(tab.next_job, next_job);
             assert_eq!(tab.exclusions.len(), 2);
 
-            let undo = view.labels(&tab, &shared).required("Undo");
-            assert_eq!(view.click(&mut tab, &mut shared, undo.center()), 1);
+            let restore_all = view.labels(&tab, &shared).required("Restore all");
+            assert_eq!(view.click(&mut tab, &mut shared, restore_all.center()), 1);
             assert_eq!(tab.next_job, next_job + 1);
-            assert_eq!(tab.exclusions, [exclusion_key(&["box", "hidden"])]);
-            assert!(tab.exclusion_undo.is_none());
-            assert!(tab.popup == Some(Popup::Exclusions));
+            assert!(tab.exclusions.is_empty());
+            assert!(tab.popup.is_none());
         }
 
         #[test]
@@ -4534,7 +4271,7 @@ mod tests {
         #[test]
         fn ordinary_delete_permanent_fallback_preserves_queued_copy() {
             let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            let (mut tab, mut shared) = tab_with_exclusions(dir.path());
             tab.op_running = true;
             select(&mut tab, &mut shared, &["keep"], 0);
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
@@ -4566,187 +4303,6 @@ mod tests {
                 std::fs::read_to_string(tab.roots[0].join("keep")).unwrap(),
                 "keep on disk"
             );
-        }
-
-        #[test]
-        fn undo_restores_only_the_last_batch_including_absorbed_children_in_order() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = marked_tab(dir.path());
-            let view = View::new();
-            for root in &tab.roots {
-                std::fs::write(root.join("skip/deep"), "x").unwrap();
-                std::fs::write(root.join("extra"), "x").unwrap();
-            }
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
-            finish_scan(&mut tab);
-            let skip = row_of(&tab, &["skip"]);
-            dispatch(&mut tab, &mut shared, Message::ToggleExpand(skip));
-            for key in [&["skip", "deep"][..], &["noise"][..]] {
-                select(&mut tab, &mut shared, key, 0);
-                assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-                finish_scan(&mut tab);
-            }
-
-            select(&mut tab, &mut shared, &["keep"], 1);
-            dispatch(&mut tab, &mut shared, Message::Mark);
-            select(&mut tab, &mut shared, &["skip"], 0);
-            modifiers(&mut tab, &mut shared, Modifiers::COMMAND);
-            select(&mut tab, &mut shared, &["extra"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-            modifiers(&mut tab, &mut shared, Modifiers::empty());
-            let scan = tab.jobs[0].cancel.clone();
-            let next_job = tab.next_job;
-            let labels = view.labels(&tab, &shared);
-            labels.required("3 exclusions in this comparison");
-            labels.required("2 exclusions added ·");
-            let undo = view.click_message(&tab, &shared, labels.required("Undo").center());
-            assert_eq!(dispatch(&mut tab, &mut shared, undo.clone()), 1);
-            assert!(scan.load(Ordering::Relaxed));
-            assert_eq!(tab.next_job, next_job + 1);
-            assert_eq!(tab.jobs.len(), 1);
-            assert!(tab.jobs[0].root);
-            assert!(view.labels(&tab, &shared).find("Undo").is_none());
-            assert_eq!(dispatch(&mut tab, &mut shared, undo), 0);
-            assert_eq!(tab.next_job, next_job + 1);
-            assert!(!tab.jobs[0].cancel.load(Ordering::Relaxed));
-            finish_scan(&mut tab);
-
-            row_of(&tab, &["skip"]);
-            row_of(&tab, &["extra"]);
-            assert!(!tab.search_names().contains(&"noise".into()));
-            assert!(!tab.search_names().contains(&"deep".into()));
-            let labels = view.labels(&tab, &shared);
-            labels.assert_right_pane_mark("keep");
-            labels.required("2 exclusions in this comparison");
-            let manage = labels.required("Manage");
-            assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
-            let labels = view.labels(&tab, &shared);
-            let child = labels.required(&["skip", "deep"].join(std::path::MAIN_SEPARATOR_STR));
-            assert!(child.y < labels.required("noise").y);
-            assert!(labels.find("Undo").is_none());
-        }
-
-        #[test]
-        fn undo_offer_survives_no_ops_but_not_individual_or_bulk_restore() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = marked_tab(dir.path());
-            let view = View::new();
-            select(&mut tab, &mut shared, &["noise"], 0);
-            modifiers(&mut tab, &mut shared, Modifiers::COMMAND);
-            select(&mut tab, &mut shared, &["skip"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-            modifiers(&mut tab, &mut shared, Modifiers::empty());
-            let next_job = tab.next_job;
-            let scan = tab.jobs[0].cancel.clone();
-            let labels = view.labels(&tab, &shared);
-            let undo = view.click_message(&tab, &shared, labels.required("Undo").center());
-            select(&mut tab, &mut shared, &[], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 0);
-            let absent = Message::RestoreExclusion(exclusion_key(&["absent"]));
-            assert_eq!(dispatch(&mut tab, &mut shared, absent), 0);
-            assert_eq!(tab.next_job, next_job);
-            assert!(!scan.load(Ordering::Relaxed));
-            let labels = view.labels(&tab, &shared);
-            labels.required("2 exclusions added ·");
-            labels.required("Undo");
-            labels.required("2 exclusions in this comparison");
-            finish_scan(&mut tab);
-
-            let manage = view.labels(&tab, &shared).required("Manage");
-            assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
-            let labels = view.labels(&tab, &shared);
-            labels.required("skip");
-            labels.required("noise");
-            let restore = labels.required("Restore");
-            assert_eq!(view.click(&mut tab, &mut shared, restore.center()), 1);
-            let labels = view.labels(&tab, &shared);
-            labels.required("1 exclusions in this comparison");
-            assert!(labels.find("Undo").is_none());
-            assert_eq!(dispatch(&mut tab, &mut shared, undo), 0);
-            finish_scan(&mut tab);
-
-            let restored = ["skip", "noise"]
-                .into_iter()
-                .find(|name| tab.search_names().iter().any(|row| row == name))
-                .expect("one row was restored");
-            select(&mut tab, &mut shared, &[restored], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-            let labels = view.labels(&tab, &shared);
-            let undo = view.click_message(&tab, &shared, labels.required("Undo").center());
-            let manage = labels.required("Manage");
-            assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
-            let restore_all = view.labels(&tab, &shared).required("Restore all");
-            assert_eq!(view.click(&mut tab, &mut shared, restore_all.center()), 1);
-            let next_job = tab.next_job;
-            assert_eq!(
-                dispatch(&mut tab, &mut shared, Message::RestoreAllExclusions),
-                0
-            );
-            assert_eq!(dispatch(&mut tab, &mut shared, undo), 0);
-            assert_eq!(tab.next_job, next_job);
-            finish_scan(&mut tab);
-            let labels = view.labels(&tab, &shared);
-            assert!(labels.find("Manage").is_none());
-            assert!(labels.find("Undo").is_none());
-            row_of(&tab, &["skip"]);
-            row_of(&tab, &["noise"]);
-        }
-
-        #[test]
-        fn undo_offer_is_tab_local_and_follows_the_exclusion_lifetime() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = marked_tab(dir.path());
-            let view = View::new();
-            select(&mut tab, &mut shared, &["noise"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-            finish_scan(&mut tab);
-
-            let (mut other, _) = DirDiff::new(tab.roots.clone(), Vec::new(), false, &mut shared);
-            finish_scan(&mut other);
-            assert!(view.labels(&other, &shared).find("Undo").is_none());
-            row_of(&other, &["noise"]);
-
-            for message in [Message::Refresh, Message::Swap, Message::ToggleTextFilters] {
-                assert_eq!(dispatch(&mut tab, &mut shared, message), 1);
-                finish_scan(&mut tab);
-            }
-            shared.settings.folder_shallow_comparison = !shared.settings.folder_shallow_comparison;
-            assert_eq!(tab.settings_changed(&shared).units(), 1);
-            finish_scan(&mut tab);
-            let labels = view.labels(&tab, &shared);
-            labels.required("1 exclusions added ·");
-            let undo = labels.required("Undo");
-            assert_eq!(view.click(&mut tab, &mut shared, undo.center()), 1);
-            finish_scan(&mut tab);
-            row_of(&tab, &["noise"]);
-            let labels = view.labels(&tab, &shared);
-            assert!(labels.find("Manage").is_none());
-            assert!(labels.find("Undo").is_none());
-
-            for archive in [false, true] {
-                let (mut tab, mut shared) = marked_tab(dir.path());
-                select(&mut tab, &mut shared, &["noise"], 0);
-                assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-                let undo = view.labels(&tab, &shared).required("Undo");
-                let undo = view.click_message(&tab, &shared, undo.center());
-                if archive {
-                    assert_eq!(tab.open_archive(0).units(), 1);
-                } else {
-                    let folder = dir.path().join("new");
-                    std::fs::create_dir(&folder).unwrap();
-                    let mut events = Vec::new();
-                    let task =
-                        tab.update(Message::Browsed(0, Some(folder)), &mut shared, &mut events);
-                    assert_eq!(task.units(), 1);
-                    assert!(matches!(events.as_slice(), [Event::Recent(_)]));
-                }
-                let labels = view.labels(&tab, &shared);
-                assert!(labels.find("Manage").is_none());
-                assert!(labels.find("Undo").is_none());
-                let next_job = tab.next_job;
-                assert_eq!(dispatch(&mut tab, &mut shared, undo), 0);
-                assert_eq!(tab.next_job, next_job);
-            }
         }
 
         #[test]
@@ -4810,7 +4366,7 @@ mod tests {
         }
 
         #[test]
-        fn exclusion_panel_count_is_conditional_and_counts_top_level_keys() {
+        fn t17_exclusion_bar_has_one_count_without_undo() {
             let dir = tempfile::tempdir().unwrap();
             let (mut tab, mut shared) = marked_tab(dir.path());
             let view = View::new();
@@ -4831,7 +4387,11 @@ mod tests {
             finish_scan(&mut tab);
 
             let labels = view.labels(&tab, &shared);
-            let headline = "Identical except for 1 exclusions from this comparison";
+            assert!(
+                labels.find("Undo").is_none(),
+                "do not offer Undo for exclusions"
+            );
+            let headline = "No differences found among visible items";
             let banner = labels.required(headline);
             let count = labels.required("1 exclusions in this comparison");
             let manage = labels.required("Manage");
@@ -4904,8 +4464,6 @@ mod tests {
             assert!(labels.find("no longer exists").is_none());
             dispatch(&mut tab, &mut shared, Message::ClosePopup);
 
-            select(&mut tab, &mut shared, &["keep"], 1);
-            dispatch(&mut tab, &mut shared, Message::Mark);
             view.click(&mut tab, &mut shared, manage.center());
             let labels = view.labels(&tab, &shared);
             let gone = labels.required("gone");
@@ -4922,7 +4480,6 @@ mod tests {
             assert!(tab.search_names().contains(&"gone".into()));
             assert!(!tab.search_names().contains(&"noise".into()));
             let labels = view.labels(&tab, &shared);
-            labels.assert_right_pane_mark("keep");
             labels.required("2 exclusions in this comparison");
             let restore_all = labels.required("Restore all");
             assert_eq!(view.click(&mut tab, &mut shared, restore_all.center()), 1);
@@ -4932,11 +4489,10 @@ mod tests {
             assert!(labels.find("Restore all").is_none());
             assert!(tab.search_names().contains(&"noise".into()));
             row_of(&tab, &["skip", "deep"]);
-            labels.assert_right_pane_mark("keep");
         }
 
         #[test]
-        fn exclusion_panel_restore_all_replaces_a_running_restore_without_losing_the_mark() {
+        fn exclusion_panel_restore_all_replaces_a_running_restore() {
             let dir = tempfile::tempdir().unwrap();
             let (mut tab, mut shared) = marked_tab(dir.path());
             let view = View::new();
@@ -4967,93 +4523,12 @@ mod tests {
             finish_scan(&mut tab);
 
             let labels = view.labels(&tab, &shared);
-            labels.assert_right_pane_mark("keep");
+            assert!(tab.marked.is_none());
             assert!(labels.find("Manage").is_none());
             assert_eq!(
                 dispatch(&mut tab, &mut shared, Message::RestoreAllExclusions),
                 0
             );
-        }
-
-        #[test]
-        fn bound_noop_exclude_dismisses_both_popups() {
-            use crate::command::{Alternative, Chord};
-            use iced::keyboard::{self, Location, key};
-
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = marked_tab(dir.path());
-            shared.shortcuts = Bindings::default()
-                .edited(
-                    "exclude-from-comparison",
-                    Some(vec![Alternative::Custom(Chord::parse("F6").unwrap())]),
-                )
-                .unwrap();
-            let view = View::new();
-            select(&mut tab, &mut shared, &["noise"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-            select(&mut tab, &mut shared, &[], 1);
-            let root = tab.tree.root().unwrap();
-            let scan_id = tab.jobs[0].id;
-            let scan = tab.jobs[0].cancel.clone();
-            let next_job = tab.next_job;
-
-            let key = Key::Named(Named::F6);
-            let modifiers = Modifiers::empty();
-            let press = iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key.clone(),
-                physical_key: key::Physical::Code(key::Code::F6),
-                location: Location::Standard,
-                modifiers,
-                text: None,
-                repeat: false,
-            });
-            let mut still_open = Vec::new();
-            for (toggle, label) in [
-                (Message::ToggleFilterMenu, "File Status"),
-                (Message::ToggleExclusions, "Exclusions in this comparison"),
-            ] {
-                assert_eq!(dispatch(&mut tab, &mut shared, toggle), 0);
-                view.labels(&tab, &shared).required(label);
-                let mut messages = Vec::new();
-                view.frame(&tab, &shared, |widget, tree, layout| {
-                    let mut shell = Shell::new(&mut messages);
-                    widget.update(
-                        tree,
-                        &press,
-                        layout,
-                        mouse::Cursor::Unavailable,
-                        &view.0,
-                        &mut clipboard::Null,
-                        &mut shell,
-                        &Rectangle::with_size(SIZE),
-                    );
-                    assert!(!shell.is_event_captured(), "{label} must leave F6 ignored");
-                });
-                assert!(messages.is_empty());
-
-                let command = shared.shortcuts.resolve(Context::Folder, &key, modifiers);
-                assert_eq!(command, Some(Command::ExcludeFromComparison));
-                let mut events = Vec::new();
-                assert_eq!(
-                    tab.command(command.unwrap(), &mut shared, &mut events)
-                        .units(),
-                    0
-                );
-                assert!(events.is_empty());
-                assert_eq!(tab.sel.pane, 1);
-                assert_eq!(tab.sel.cursor, Some(root));
-                assert_eq!(tab.selected(), [root]);
-                assert_eq!(tab.exclusions, [exclusion_key(&["noise"])]);
-                assert_eq!(tab.next_job, next_job);
-                assert_eq!(tab.jobs.len(), 1);
-                assert_eq!(tab.jobs[0].id, scan_id);
-                assert!(!scan.load(Ordering::Relaxed));
-                if view.labels(&tab, &shared).find(label).is_some() {
-                    still_open.push(label);
-                }
-            }
-            assert!(still_open.is_empty(), "F6 left popups open: {still_open:?}");
         }
 
         #[test]
