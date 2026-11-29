@@ -29,6 +29,12 @@ or delete files from either folder, or compare individual text files
 in more detail.
 </p>
 
+<p>
+When you delete a folder, Meld warns you if exclusions or filters can hide
+items in the comparison. Deleting the folder can also delete items that the
+comparison does not show.
+</p>
+
 
 
 <section id="folder-mode-overview">

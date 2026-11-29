@@ -394,10 +394,6 @@ fn spanish_temporary_exclusions_render_approved_copy() {
             "{count} exclusiones añadidas ·",
         ),
         (
-            "The selection contains {count} exclusions from this comparison; their hidden contents will also be deleted",
-            "La selección contiene {count} exclusiones de esta comparación; su contenido oculto también se borrará",
-        ),
-        (
             "Identical except for {count} exclusions from this comparison",
             "Iguales salvo {count} exclusiones de esta comparación",
         ),
@@ -421,8 +417,8 @@ fn spanish_temporary_exclusions_render_approved_copy() {
         ("no longer exists", "ya no existe"),
         ("Undo", "Deshacer"),
         (
-            "The selection may contain hidden contents from this comparison's exclusions; these contents will also be deleted",
-            "La selección puede contener contenido oculto de las exclusiones de esta comparación; ese contenido también se borrará",
+            "Deleting a folder may also delete items not shown in the comparison.",
+            "Al borrar una carpeta, también se pueden borrar elementos que no se muestran en la comparación.",
         ),
         ("Move to Trash?", "¿Mover a la papelera?"),
         ("Move to Trash", "Mover a la papelera"),
