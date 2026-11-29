@@ -468,44 +468,6 @@ pub struct FolderOptions {
     pub excluded: Vec<Vec<String>>,
 }
 
-impl FolderOptions {
-    /// The key used to match a filename across panes, not a stored row key.
-    pub fn name_key(&self, name: &str) -> String {
-        let mut key = if self.ignore_case {
-            name.to_lowercase()
-        } else {
-            name.to_string()
-        };
-        if self.normalize_encoding {
-            // NFC or NFD would work; this is for matching only
-            key = key.nfc().collect();
-        }
-        key
-    }
-
-    /// Whether a row key is excluded; names match exactly
-    ///
-    /// The empty key names the root row, which is never excluded (S3)
-    pub fn is_excluded(&self, key: &[String]) -> bool {
-        !key.is_empty() && self.excluded.iter().any(|e| e.as_slice() == key)
-    }
-
-    /// The stored exclusions in the form a [`Walk`] matches them: every
-    /// key once, in stored order, and no empty key
-    ///
-    /// A key stored twice would otherwise be matched by one row and
-    /// still be reported stale, because each row removes one copy only
-    fn normalized_excluded(excluded: &[Vec<String>]) -> Vec<Vec<String>> {
-        let mut seen: HashSet<&[String]> = HashSet::new();
-        excluded
-            .iter()
-            .filter(|key| !key.is_empty())
-            .filter(|key| seen.insert(key.as_slice()))
-            .cloned()
-            .collect()
-    }
-}
-
 /// One pane's details for a row
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneStatus {
@@ -653,7 +615,15 @@ impl<'a> CanonicalListing<'a> {
     }
 
     fn add(&mut self, pane: usize, item: &str) {
-        let ci = self.options.name_key(item);
+        let mut ci = item.to_string();
+        if self.options.ignore_case {
+            ci = ci.to_lowercase();
+        }
+        if self.options.normalize_encoding {
+            // NFC or NFD would work; this is for matching only
+            ci = ci.nfc().collect();
+        }
+
         let idx = *self.index.entry(ci.clone()).or_insert_with(|| {
             self.items.push(vec![None; self.n]);
             self.items.len() - 1
@@ -936,11 +906,8 @@ impl FolderComparison {
     ///
     /// `roots` are the folder's paths in each pane (some may not exist).
     /// `symlinks` tracks followed symlinks across a scan; pass a fresh
-    /// tracker when expanding a single row.
-    ///
-    /// The folders are treated as the comparison's top level, so only
-    /// exclusions one key deep can match; use [`walk`](Self::walk) for
-    /// exclusions at every depth.
+    /// tracker when expanding a single row. Only exclusions one key deep
+    /// can match here. Use [`walk`](Self::walk) to match at every depth.
     pub fn scan_dir_cancellable(
         &self,
         roots: &[PathBuf],
@@ -948,18 +915,15 @@ impl FolderComparison {
         cancel: Option<&AtomicBool>,
     ) -> Option<DirScan> {
         self.scan_level(roots, symlinks, cancel, &[])
-            .map(|level| level.scan)
     }
 
-    /// Scan one folder level whose row key is `key`, also deciding the
-    /// excluded keys one name below that key
     fn scan_level(
         &self,
         roots: &[PathBuf],
         symlinks: &mut SymlinkTracker,
         cancel: Option<&AtomicBool>,
         key: &[String],
-    ) -> Option<LevelScan> {
+    ) -> Option<DirScan> {
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let n = roots.len();
         let mut errors = Vec::new();
@@ -967,14 +931,6 @@ impl FolderComparison {
         let mut differences = false;
         let mut dirs = CanonicalListing::new(n, &self.options);
         let mut files = CanonicalListing::new(n, &self.options);
-        // Entries a pane lists but this scan skips for a filter or policy
-        // reason. They exist, so an exclusion of that name is not stale,
-        // but they give no row, so keys below them stay undecided
-        let mut skipped: Vec<String> = Vec::new();
-        // A pane that fails to list the folder, or fails to read one of
-        // its entries, leaves names this level cannot determine, so a key
-        // one name below it is undecided, not stale
-        let mut partial = false;
 
         for (pane, root) in roots.iter().enumerate() {
             if !root.is_dir() {
@@ -988,7 +944,6 @@ impl FolderComparison {
                         message: io_message(&err),
                     });
                     differences = true;
-                    partial = true;
                     continue;
                 }
             };
@@ -996,10 +951,7 @@ impl FolderComparison {
                 if cancelled() {
                     return None;
                 }
-                let Ok(entry) = entry else {
-                    partial = true;
-                    continue;
-                };
+                let Ok(entry) = entry else { continue };
                 let os_name = entry.file_name();
                 let Some(name) = os_name.to_str() else {
                     use std::os::unix::ffi::OsStrExt;
@@ -1011,7 +963,6 @@ impl FolderComparison {
                     continue;
                 };
                 if self.is_filtered_name(name) {
-                    skipped.push(name.to_string());
                     continue;
                 }
                 let path = root.join(name);
@@ -1023,24 +974,21 @@ impl FolderComparison {
                             pane,
                             message: format!("{name}: {}", io_message(&err)),
                         });
-                        skipped.push(name.to_string());
                         continue;
                     }
                 };
                 let file_type = meta.file_type();
                 if file_type.is_symlink() {
                     if self.options.ignore_symlinks {
-                        skipped.push(name.to_string());
                         continue;
                     }
                     if !symlinks.followed.insert((meta.dev(), meta.ino())) {
-                        skipped.push(name.to_string());
                         continue;
                     }
                     match fs::metadata(&path) {
                         Ok(target) if target.is_file() => files.add(pane, name),
                         Ok(target) if target.is_dir() => dirs.add(pane, name),
-                        Ok(_) => skipped.push(name.to_string()),
+                        Ok(_) => {}
                         Err(err) => {
                             let message = if err.kind() == io::ErrorKind::NotFound {
                                 format!("{name}: Dangling symlink")
@@ -1049,19 +997,14 @@ impl FolderComparison {
                             };
                             errors.push(ScanError { pane, message });
                             differences = true;
-                            // The symlink entry itself exists, so its key
-                            // is not stale and a key below it is undecided
-                            skipped.push(name.to_string());
                         }
                     }
                 } else if file_type.is_file() {
                     files.add(pane, name);
                 } else if file_type.is_dir() {
                     dirs.add(pane, name);
-                } else {
-                    // Other file types (devices, sockets, ...) are ignored
-                    skipped.push(name.to_string());
                 }
+                // Other file types (devices, sockets, ...) are ignored
             }
         }
 
@@ -1090,17 +1033,15 @@ impl FolderComparison {
         let join = |names: &[String]| -> Vec<PathBuf> {
             roots.iter().zip(names).map(|(r, n)| r.join(n)).collect()
         };
-        // Keep each matching key active across both the directory and file groups.
-        let level = key.len();
-        let mut excluded_here: Vec<_> = self
+        let depth = key.len();
+        let excluded_here: Vec<_> = self
             .options
             .excluded
             .iter()
-            .filter(|e| e.len() == level + 1 && e[..level] == *key)
-            .map(|e| (e, false))
+            .filter(|excluded| excluded.len() == depth + 1 && excluded.starts_with(key))
+            .map(|excluded| &excluded[depth])
             .collect();
         let mut children = Vec::new();
-        let mut filtered = Vec::new();
         for (names, is_dir) in dirs
             .get()
             .into_iter()
@@ -1110,17 +1051,12 @@ impl FolderComparison {
             if cancelled() {
                 return None;
             }
-            // Record presence without consuming the exclusion: another group can share this key.
-            if let Some((_, matched)) = excluded_here.iter_mut().find(|(e, _)| e[level] == names[0])
-            {
-                *matched = true;
+            // A directory group and a file group can share the same key.
+            if excluded_here.contains(&&names[0]) {
                 continue;
             }
             let paths = join(&names);
             if !self.passes_status_filters(&paths) {
-                // Kept, so an exclusion below a hidden folder can still
-                // be checked against the rows this level lists
-                filtered.push(names);
                 continue;
             }
             let status = self.row_status(&paths);
@@ -1132,16 +1068,6 @@ impl FolderComparison {
                 status,
             });
         }
-        // A partial listing cannot prove absence. Filtered or skipped entries still exist.
-        let stale = if partial {
-            Vec::new()
-        } else {
-            excluded_here
-                .into_iter()
-                .filter(|(e, matched)| !matched && !skipped.iter().any(|name| name == &e[level]))
-                .map(|(e, _)| e.clone())
-                .collect()
-        };
 
         let outcome = if !children.is_empty() {
             ScanOutcome::Entries
@@ -1153,21 +1079,15 @@ impl FolderComparison {
             ScanOutcome::Prune
         };
 
-        Some(LevelScan {
-            scan: DirScan {
-                roots: roots.to_vec(),
-                children,
-                errors,
-                invalid_filenames,
-                shadowed,
-                whitespace,
-                outcome,
-                differences,
-            },
-            stale,
-            filtered,
-            skipped,
-            partial,
+        Some(DirScan {
+            roots: roots.to_vec(),
+            children,
+            errors,
+            invalid_filenames,
+            shadowed,
+            whitespace,
+            outcome,
+            differences,
         })
     }
 
@@ -1176,31 +1096,11 @@ impl FolderComparison {
     /// The iterator owns a clone of the comparison, so it can be moved
     /// to another thread.
     pub fn walk(&self, roots: &[PathBuf]) -> Walk {
-        // Normalising once at the start keeps every stale and pending list
-        // free of empty and repeated keys, so a key stored twice is matched
-        // and reported at most once
-        let mut comparison = self.clone();
-        comparison.options.excluded = FolderOptions::normalized_excluded(&self.options.excluded);
-        let excluded = &comparison.options.excluded;
-        let pending: Vec<Vec<String>> = excluded
-            .iter()
-            .filter(|key| {
-                // An excluded ancestor already hides every key below it
-                !excluded.iter().any(|ancestor| {
-                    ancestor.len() < key.len() && key[..ancestor.len()] == ancestor[..]
-                })
-            })
-            .cloned()
-            .collect();
         Walk {
-            comparison,
-            roots: roots.to_vec(),
+            comparison: self.clone(),
             stack: vec![(Vec::new(), roots.to_vec(), Vec::new())],
             symlinks: SymlinkTracker::default(),
             cancel: None,
-            stale: Vec::new(),
-            pending,
-            finished: false,
         }
     }
 
@@ -1214,24 +1114,6 @@ impl FolderComparison {
             ..self.walk(roots)
         }
     }
-}
-
-/// One scanned folder level, plus what it decided about exclusions
-struct LevelScan {
-    /// The level's scan
-    scan: DirScan,
-    /// Excluded keys one name below this level that it found no entry for
-    stale: Vec<Vec<String>>,
-    /// Per-pane canonical names of the rows the status filters hide, so
-    /// exclusions below them are checked against the rows that exist
-    filtered: Vec<Vec<String>>,
-    /// Names of entries a pane lists but the scan skips for a filter or
-    /// policy reason; such a key is not stale, and a key below the entry
-    /// is undecided
-    skipped: Vec<String>,
-    /// Whether a pane failed to list the folder or to read one of its
-    /// entries, so this level cannot decide every name below it
-    partial: bool,
 }
 
 /// One scanned folder from [`Walk`]
@@ -1251,44 +1133,9 @@ pub struct WalkItem {
 #[derive(Debug)]
 pub struct Walk {
     comparison: FolderComparison,
-    roots: Vec<PathBuf>,
     stack: Vec<(Vec<usize>, Vec<PathBuf>, Vec<String>)>,
     symlinks: SymlinkTracker,
     cancel: Option<Arc<AtomicBool>>,
-    stale: Vec<Vec<String>>,
-    /// Stored keys whose level the walk has not scanned yet
-    pending: Vec<Vec<String>>,
-    finished: bool,
-}
-
-/// Folders a [`Walk`] lists to decide its pending keys
-///
-/// `Missing` records a key prefix no pane has, so it is listed once.
-type FoundFolders = HashMap<Vec<String>, Prefix>;
-
-/// What a stored key prefix names across the panes
-#[derive(Clone)]
-enum Prefix {
-    /// Every pane lists the prefix; these are its paths there
-    Found(Vec<PathBuf>),
-    /// A component is hidden or skipped for a filter or policy reason, so
-    /// the prefix cannot be decided without listing a folder the scan
-    /// hides or cannot list
-    Undecided,
-    /// No pane lists the prefix
-    Missing,
-}
-
-/// What a stored exclusion key names
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyState {
-    /// Some pane lists every component
-    Present,
-    /// Some component no longer exists, or is no longer a folder
-    Stale,
-    /// A component is hidden or skipped for a filter or policy reason, or
-    /// the folder holding it cannot be listed completely
-    Undecided,
 }
 
 impl Walk {
@@ -1297,129 +1144,6 @@ impl Walk {
         self.cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
-    }
-
-    /// Excluded keys that no folder row matched, so the paths no longer
-    /// exist.
-    ///
-    /// Every stored key is checked: a key below a folder the walk never
-    /// reached is stale unless every component still names a row, so a
-    /// path deleted outside Meld is reported. An entry a filter or a
-    /// symlink policy skipped still exists, so its key is not stale; a key
-    /// below such an entry is undecided and is not reported, because
-    /// deciding it would list a folder the scan hides. A folder a pane
-    /// cannot list, or lists only partially, leaves its children unknown,
-    /// so no key below it is reported either. Keys below an
-    /// excluded folder are absorbed and never reported. The list is
-    /// complete once the walk has ended; a cancelled walk reports only
-    /// what it checked.
-    pub fn stale_exclusions(&self) -> &[Vec<String>] {
-        &self.stale
-    }
-
-    /// Decide the stored keys whose level the walk never scanned, such
-    /// as keys below a folder no pane has, by listing each ancestor
-    /// folder from the roots down
-    fn finish(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        let mut folders = FoundFolders::new();
-        folders.insert(Vec::new(), Prefix::Found(self.roots.clone()));
-        for key in std::mem::take(&mut self.pending) {
-            let state = self.resolve(&key, &mut folders);
-            if self.cancelled() {
-                return;
-            }
-            if state == KeyState::Stale {
-                self.stale.push(key);
-            }
-        }
-    }
-
-    /// What `key` names, in the canonical, first-pane spelling
-    /// [`scan_level`] uses
-    fn resolve(&self, key: &[String], folders: &mut FoundFolders) -> KeyState {
-        let Some((name, parent)) = key.split_last() else {
-            return KeyState::Stale;
-        };
-        match self.folder(parent, folders) {
-            Prefix::Undecided => KeyState::Undecided,
-            Prefix::Missing => KeyState::Stale,
-            Prefix::Found(roots) => {
-                let Some(level) = self.comparison.scan_level(
-                    &roots,
-                    &mut SymlinkTracker::default(),
-                    self.cancel.as_deref(),
-                    parent,
-                ) else {
-                    return KeyState::Undecided;
-                };
-                if level.scan.children.iter().any(|row| row.names[0] == *name)
-                    || level.filtered.iter().any(|names| names[0] == *name)
-                    || level.skipped.iter().any(|skipped| skipped == name)
-                {
-                    KeyState::Present
-                } else if level.partial {
-                    // A failed or partial listing may have held the name
-                    KeyState::Undecided
-                } else {
-                    KeyState::Stale
-                }
-            }
-        }
-    }
-
-    /// The paths of the folder a key prefix names in each pane, listing
-    /// every ancestor level; `Missing` when no pane has that folder
-    fn folder(&self, prefix: &[String], folders: &mut FoundFolders) -> Prefix {
-        if let Some(found) = folders.get(prefix) {
-            return found.clone();
-        }
-        let Some((name, parent)) = prefix.split_last() else {
-            return Prefix::Missing;
-        };
-        let found = match self.folder(parent, folders) {
-            Prefix::Found(roots) if !roots.iter().any(|r| r.is_dir()) => Prefix::Missing,
-            Prefix::Found(roots) => {
-                let level = self.comparison.scan_level(
-                    &roots,
-                    &mut SymlinkTracker::default(),
-                    self.cancel.as_deref(),
-                    parent,
-                );
-                match level {
-                    // A cancelled walk decides nothing
-                    None => Prefix::Undecided,
-                    Some(level) => {
-                        if let Some(row) =
-                            level.scan.children.iter().find(|row| row.names[0] == *name)
-                        {
-                            Prefix::Found(row.paths.clone())
-                        } else if let Some(names) =
-                            level.filtered.iter().find(|names| names[0] == *name)
-                        {
-                            Prefix::Found(roots.iter().zip(names).map(|(r, n)| r.join(n)).collect())
-                        } else if level.skipped.iter().any(|skipped| skipped == name) {
-                            // Deciding this key would mean listing a folder
-                            // the scan hides, so it stays undecided
-                            Prefix::Undecided
-                        } else if level.partial {
-                            // The level could not read every name, so this
-                            // one may still exist
-                            Prefix::Undecided
-                        } else {
-                            Prefix::Missing
-                        }
-                    }
-                }
-            }
-            // An undecided or missing ancestor decides its descendants
-            other => other,
-        };
-        folders.insert(prefix.to_vec(), found.clone());
-        found
     }
 }
 
@@ -1431,26 +1155,17 @@ impl Iterator for Walk {
             if self.cancelled() {
                 return None;
             }
-            let Some((tree_path, roots, key)) = self.stack.pop() else {
-                self.finish();
-                return None;
-            };
+            let (tree_path, roots, key) = self.stack.pop()?;
             // Rows whose folders have vanished are skipped
             if !roots.iter().any(|r| r.is_dir()) {
                 continue;
             }
-            let level = self.comparison.scan_level(
+            let scan = self.comparison.scan_level(
                 &roots,
                 &mut self.symlinks,
                 self.cancel.as_deref(),
                 &key,
             )?;
-            let scan = level.scan;
-            self.stale.extend(level.stale);
-            // This level decided the keys one name below it
-            let depth = key.len();
-            self.pending
-                .retain(|e| !(e.len() == depth + 1 && e[..depth] == key[..]));
             for (i, child) in scan.children.iter().enumerate().rev() {
                 if child.is_dir {
                     let mut path = tree_path.clone();
@@ -2080,7 +1795,6 @@ mod tests {
                 .all(|i| !i.scan.roots.iter().any(|r| r.ends_with("skip"))),
             "the excluded folder is never scanned"
         );
-        assert!(walk.stale_exclusions().is_empty());
     }
 
     #[test]
@@ -2114,433 +1828,6 @@ mod tests {
         // The canonical, first-pane spelling is the key
         let scan = insensitive(&[&["Readme"]]).scan_dir(&roots, &mut SymlinkTracker::default());
         assert!(scan.children.is_empty());
-    }
-
-    #[test]
-    fn stale_exclusions_are_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root.join("dir")).unwrap();
-            fs::write(root.join("here.txt"), b"x").unwrap();
-            fs::write(root.join("dir/kept.txt"), b"x").unwrap();
-        }
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(
-            &[
-                &["here.txt"],
-                &["gone"],
-                &["dir", "kept.txt"],
-                &["dir", "gone.txt"],
-            ],
-            StatusFilters::default(),
-        );
-        let mut walk = cmp.walk(&roots);
-        let _items: Vec<WalkItem> = walk.by_ref().collect();
-        let mut stale = walk.stale_exclusions().to_vec();
-        stale.sort();
-        assert_eq!(
-            stale,
-            vec![
-                vec!["dir".to_string(), "gone.txt".to_string()],
-                vec!["gone".to_string()]
-            ],
-            "only keys no pane matched are stale"
-        );
-    }
-
-    #[test]
-    fn exclusion_below_a_vanished_folder_is_stale() {
-        // S8, rule 1: the walk never reaches a level whose ancestor
-        // folder no pane has, or whose ancestor is no longer a folder
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root.join("keep")).unwrap();
-            fs::write(root.join("keep/f.txt"), b"x").unwrap();
-            fs::create_dir_all(root.join("skip")).unwrap();
-            fs::write(root.join("skip/child.txt"), b"x").unwrap();
-        }
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(
-            &[
-                &["gone", "deep.txt"],
-                &["keep", "f.txt", "inside.txt"],
-                &["skip"],
-                &["skip", "child.txt"],
-            ],
-            StatusFilters::default(),
-        );
-        let mut walk = cmp.walk(&roots);
-        let _items: Vec<WalkItem> = walk.by_ref().collect();
-        let mut stale = walk.stale_exclusions().to_vec();
-        stale.sort();
-        assert_eq!(
-            stale,
-            vec![
-                vec!["gone".to_string(), "deep.txt".to_string()],
-                vec![
-                    "keep".to_string(),
-                    "f.txt".to_string(),
-                    "inside.txt".to_string()
-                ],
-            ],
-            "a folder no pane has and a file are not folders, so their keys are \
-             stale, while the key below the excluded folder is absorbed"
-        );
-    }
-
-    #[test]
-    fn every_exclusion_is_stale_without_a_root_folder() {
-        // S8, rule 3: no pane root is a folder, so no key exists
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        fs::write(&b, b"x").unwrap();
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(
-            &[&["gone.txt"], &["dir", "f.txt"]],
-            StatusFilters::default(),
-        );
-        let mut walk = cmp.walk(&roots);
-        assert!(walk.next().is_none(), "no level is scanned");
-        assert_eq!(
-            walk.stale_exclusions(),
-            [
-                vec!["gone.txt".to_string()],
-                vec!["dir".to_string(), "f.txt".to_string()]
-            ],
-            "every stored key is stale"
-        );
-    }
-
-    #[test]
-    fn exclusion_whose_row_still_exists_is_not_stale() {
-        // S8, rule 4: a key whose row exists is not stale, whether the
-        // walk reached its level or the check below a vanished folder
-        // listed the rows that still hold it
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root.join("dir")).unwrap();
-            fs::write(root.join("dir/one.txt"), b"x").unwrap();
-            fs::write(root.join("dir/two.txt"), b"x").unwrap();
-        }
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(
-            &[
-                &["ghost", "gone.txt"],
-                &["dir", "one.txt"],
-                &["dir", "two.txt"],
-            ],
-            StatusFilters::default(),
-        );
-        let mut walk = cmp.walk(&roots);
-        let _items: Vec<WalkItem> = walk.by_ref().collect();
-        assert_eq!(
-            walk.stale_exclusions(),
-            [vec!["ghost".to_string(), "gone.txt".to_string()]],
-            "only the key no row holds is stale"
-        );
-    }
-
-    #[test]
-    fn exclusion_of_a_name_filtered_folder_is_not_reported() {
-        // S8, rules 1 and 2: a folder an active name filter hides still
-        // exists, so its key is not stale, and a key below it is
-        // undecided; the hidden folder is never listed to decide it
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root.join("hidden")).unwrap();
-            fs::write(root.join("hidden/noise.txt"), b"x").unwrap();
-            fs::write(root.join("kept.txt"), b"x").unwrap();
-        }
-        let roots = vec![a, b];
-        let stale_of = |excluded: &[&[&str]]| {
-            let options = FolderOptions {
-                excluded: excluded
-                    .iter()
-                    .map(|k| k.iter().map(|s| s.to_string()).collect())
-                    .collect(),
-                ..FolderOptions::default()
-            };
-            let filters = vec![FilterEntry::new(
-                "Hidden",
-                true,
-                "hidden",
-                FilterKind::Shell,
-            )];
-            let cmp = FolderComparison::new(options, filters, Vec::new());
-            let mut walk = cmp.walk(&roots);
-            let items: Vec<WalkItem> = walk.by_ref().collect();
-            assert!(
-                items
-                    .iter()
-                    .all(|item| !item.scan.roots.iter().any(|r| r.ends_with("hidden"))),
-                "the hidden folder is never listed"
-            );
-            walk.stale_exclusions().to_vec()
-        };
-
-        assert_eq!(
-            stale_of(&[&["hidden"][..]]),
-            Vec::<Vec<String>>::new(),
-            "a folder a name filter hides is not stale"
-        );
-        assert_eq!(
-            stale_of(&[&["hidden", "noise.txt"][..], &["hidden", "gone.txt"]]),
-            Vec::<Vec<String>>::new(),
-            "a key below a folder a name filter hides is undecided, so it is not reported"
-        );
-    }
-
-    #[test]
-    fn exclusion_of_an_ignored_symlink_is_not_reported() {
-        // S8, rules 1 and 2: ignore_symlinks skips the entry, so its key
-        // is not stale and a key below it stays undecided
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root.join("real")).unwrap();
-            fs::write(root.join("real/x.txt"), b"x").unwrap();
-            std::os::unix::fs::symlink("real", root.join("link")).unwrap();
-        }
-        let roots = vec![a, b];
-        let stale_of = |excluded: &[&[&str]]| {
-            let options = FolderOptions {
-                ignore_symlinks: true,
-                excluded: excluded
-                    .iter()
-                    .map(|k| k.iter().map(|s| s.to_string()).collect())
-                    .collect(),
-                ..FolderOptions::default()
-            };
-            let cmp = FolderComparison::new(options, default_filename_filters(), Vec::new());
-            let mut walk = cmp.walk(&roots);
-            let items: Vec<WalkItem> = walk.by_ref().collect();
-            assert!(
-                items
-                    .iter()
-                    .all(|item| { item.scan.children.iter().all(|row| row.names[0] != "link") }),
-                "the ignored symlink is never listed"
-            );
-            walk.stale_exclusions().to_vec()
-        };
-
-        assert_eq!(
-            stale_of(&[&["link"][..]]),
-            Vec::<Vec<String>>::new(),
-            "an ignored symlink entry exists, so its key is not stale"
-        );
-        assert_eq!(
-            stale_of(&[&["link", "x.txt"][..]]),
-            Vec::<Vec<String>>::new(),
-            "a key below an ignored symlink is undecided, so it is not reported"
-        );
-    }
-
-    #[test]
-    fn exclusion_of_an_other_file_type_entry_is_not_reported() {
-        // S8, rule 1: a socket is skipped as neither a file nor a folder,
-        // but the entry exists, so its key is not stale
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root).unwrap();
-        }
-        let _listeners: Vec<std::os::unix::net::UnixListener> = [&a, &b]
-            .iter()
-            .filter_map(|root| std::os::unix::net::UnixListener::bind(root.join("sock")).ok())
-            .collect();
-        if _listeners.len() != 2 {
-            return; // This volume does not allow unix sockets
-        }
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(&[&["sock"][..]], StatusFilters::default());
-        let mut walk = cmp.walk(&roots);
-        let items: Vec<WalkItem> = walk.by_ref().collect();
-        assert!(
-            items
-                .iter()
-                .all(|item| { item.scan.children.iter().all(|row| row.names[0] != "sock") }),
-            "a socket is not a row"
-        );
-        assert_eq!(
-            walk.stale_exclusions(),
-            Vec::<Vec<String>>::new(),
-            "the socket entry exists, so its key is not stale"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn exclusion_of_a_dangling_symlink_is_not_reported() {
-        // S8, rules 1 and 2: the symlink entry exists even when its
-        // target does not, so its key is not stale and a key below it is
-        // undecided
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root).unwrap();
-            fs::write(root.join("kept.txt"), b"x").unwrap();
-            std::os::unix::fs::symlink(root.join("no-target"), root.join("dangling")).unwrap();
-        }
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(
-            &[&["dangling"][..], &["dangling", "child.txt"]],
-            StatusFilters::default(),
-        );
-        let mut walk = cmp.walk(&roots);
-        let items: Vec<WalkItem> = walk.by_ref().collect();
-        assert!(
-            items.iter().all(|item| item
-                .scan
-                .children
-                .iter()
-                .all(|row| row.names[0] != "dangling")),
-            "a dangling symlink gives no row"
-        );
-        assert_eq!(
-            walk.stale_exclusions(),
-            Vec::<Vec<String>>::new(),
-            "a dangling symlink entry exists, so its key is not stale"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn exclusion_below_an_unlistable_folder_is_not_reported() {
-        // S8, rules 1 and 2: a pane that cannot list a folder leaves its
-        // children unknown, so a key below it and a key below those are
-        // undecided, and the folder is never listed to decide them
-        use std::os::unix::fs::PermissionsExt;
-
-        /// Puts the folder's permissions back when the test ends
-        struct Restore(PathBuf, fs::Permissions);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = fs::set_permissions(&self.0, self.1.clone());
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        fs::create_dir_all(a.join("locked/deep")).unwrap();
-        fs::write(a.join("locked/kept.txt"), b"x").unwrap();
-        fs::write(a.join("locked/deep/x.txt"), b"x").unwrap();
-        fs::create_dir_all(&b).unwrap();
-        let roots = vec![a.clone(), b];
-
-        let locked = a.join("locked");
-        let original = fs::metadata(&locked).unwrap().permissions();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let _restore = Restore(locked.clone(), original);
-        if fs::read_dir(&locked).is_ok() {
-            eprintln!("this volume lists a folder without its read permission");
-            return;
-        }
-
-        let cmp = excluded_comparison(
-            &[
-                &["locked", "kept.txt"][..],
-                &["locked", "gone.txt"],
-                &["locked", "deep", "x.txt"],
-                &["locked", "deep", "gone.txt"],
-            ],
-            StatusFilters::default(),
-        );
-        let mut walk = cmp.walk(&roots);
-        let _items: Vec<WalkItem> = walk.by_ref().collect();
-        assert_eq!(
-            walk.stale_exclusions(),
-            Vec::<Vec<String>>::new(),
-            "a folder a pane cannot list leaves its children undecided at every depth"
-        );
-    }
-
-    #[test]
-    fn exclusion_of_a_missing_child_of_a_listed_folder_is_stale() {
-        // S8, rule 3: the T1b rule is unchanged where a folder is listed
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root.join("sub")).unwrap();
-            fs::write(root.join("sub/kept.txt"), b"x").unwrap();
-        }
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(
-            &[&["sub", "kept.txt"][..], &["sub", "gone.txt"]],
-            StatusFilters::default(),
-        );
-        let mut walk = cmp.walk(&roots);
-        let _items: Vec<WalkItem> = walk.by_ref().collect();
-        assert_eq!(
-            walk.stale_exclusions(),
-            [vec!["sub".to_string(), "gone.txt".to_string()]],
-            "a child no pane lists is stale, while the listed ones are not"
-        );
-    }
-
-    #[test]
-    fn unreached_exclusion_keys_keep_exact_matching_with_ignore_case_on() {
-        // S2, S8, rule 1: the key uses the canonical row name, so a key
-        // spelled differently is stale even with ignore-case on
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root.join("Dir")).unwrap();
-            fs::write(root.join("Dir/x.txt"), b"x").unwrap();
-        }
-        fs::write(a.join("Readme"), b"x").unwrap();
-        fs::write(b.join("readme"), b"x").unwrap();
-        fs::create_dir_all(b.join("dir")).unwrap();
-        fs::write(b.join("dir/x.txt"), b"x").unwrap();
-        let roots = vec![a, b];
-
-        let insensitive = |excluded: &[&[&str]]| {
-            let options = FolderOptions {
-                ignore_case: true,
-                excluded: excluded
-                    .iter()
-                    .map(|k| k.iter().map(|s| s.to_string()).collect())
-                    .collect(),
-                ..FolderOptions::default()
-            };
-            FolderComparison::new(options, Vec::new(), Vec::new())
-        };
-        let stale_of = |cmp: FolderComparison| {
-            let mut walk = cmp.walk(&roots);
-            let _items: Vec<WalkItem> = walk.by_ref().collect();
-            let mut stale = walk.stale_exclusions().to_vec();
-            stale.sort();
-            stale
-        };
-
-        // The first pane's spelling is the key at every depth
-        assert_eq!(
-            stale_of(insensitive(&[&["Readme"], &["Dir", "x.txt"]])),
-            Vec::<Vec<String>>::new(),
-            "the canonical spelling matches"
-        );
-        assert_eq!(
-            stale_of(insensitive(&[&["readme"], &["dir", "x.txt"]])),
-            vec![
-                vec!["dir".to_string(), "x.txt".to_string()],
-                vec!["readme".to_string()],
-            ],
-            "a differently spelled key is stale"
-        );
     }
 
     #[test]
@@ -2598,37 +1885,19 @@ mod tests {
                 ("lftrailing.txt".into(), false, State::New),
             ]
         );
-        let mut walk = cmp.walk(&roots);
-        let items: Vec<WalkItem> = walk.by_ref().collect();
-        assert_eq!(items.len(), 7);
-        assert!(walk.stale_exclusions().is_empty());
-    }
-
-    #[test]
-    fn duplicate_exclusion_keys_do_not_report_false_stale() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        for root in [&a, &b] {
-            fs::create_dir_all(root).unwrap();
-            fs::write(root.join("keep.txt"), b"x").unwrap();
-        }
-        let roots = vec![a, b];
-        let cmp = excluded_comparison(&[&["keep.txt"], &["keep.txt"]], StatusFilters::default());
-        let mut walk = cmp.walk(&roots);
-        let _items: Vec<WalkItem> = walk.by_ref().collect();
-        assert!(
-            walk.stale_exclusions().is_empty(),
-            "a stored key that still names a row is never stale, even stored twice: {:?}",
-            walk.stale_exclusions()
-        );
+        assert_eq!(cmp.walk(&roots).count(), 7);
     }
 
     #[test]
     fn an_empty_exclusion_key_never_excludes_the_root() {
-        let cmp = excluded_comparison(&[&[]], StatusFilters::default());
-        assert!(!cmp.options.is_excluded(&[]));
-        assert!(!cmp.options.is_excluded(&["a".to_string()]));
+        let dir = create_sample_dir();
+        let roots = vec![dir.path().join("a"), dir.path().join("b")];
+        let filters = StatusFilters::default();
+        let without = comparison(filters).walk(&roots).collect::<Vec<_>>();
+        let with = excluded_comparison(&[&[]], filters)
+            .walk(&roots)
+            .collect::<Vec<_>>();
+        assert_eq!(with, without);
     }
 
     #[test]

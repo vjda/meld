@@ -414,7 +414,6 @@ fn spanish_temporary_exclusions_render_approved_copy() {
         ),
         ("Restore", "Restaurar"),
         ("Restore all", "Restaurar todas"),
-        ("no longer exists", "ya no existe"),
         ("Undo", "Deshacer"),
     ] {
         assert_eq!(

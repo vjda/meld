@@ -21,8 +21,6 @@ pub enum ScanEvent {
     Base(Box<Row>),
     /// Scanned folders, in walk order, and the folder being scanned.
     Items(Arc<Vec<WalkItem>>, String),
-    /// The excluded keys the finished walk found missing on disk (S8).
-    Stale(Vec<Vec<String>>),
     /// The walk finished or was cancelled.
     Done { cancelled: bool },
 }
@@ -64,13 +62,6 @@ pub fn start(
         if !batch.is_empty() && !cancelled {
             let current = describe(&prefix, batch.last());
             let _ = tx.unbounded_send(ScanEvent::Items(Arc::new(batch), current));
-        }
-        if !cancelled {
-            // The walk decides every stored key once it has ended (S8).
-            let stale = walk.stale_exclusions().to_vec();
-            if tx.unbounded_send(ScanEvent::Stale(stale)).is_err() {
-                return;
-            }
         }
         let _ = tx.unbounded_send(ScanEvent::Done { cancelled });
     });
@@ -132,66 +123,6 @@ mod tests {
             })
             .sum();
         assert_eq!(folders, 2);
-    }
-
-    #[test]
-    fn scans_report_their_stale_exclusions_before_done() {
-        let dir = tempfile::tempdir().unwrap();
-        let comparison = FolderComparison::new(
-            FolderOptions {
-                excluded: vec![vec!["gone".to_string()]],
-                ..FolderOptions::default()
-            },
-            Vec::new(),
-            Vec::new(),
-        );
-        let events: Vec<ScanEvent> = block_on(
-            start(
-                comparison,
-                vec![dir.path().to_path_buf(), dir.path().to_path_buf()],
-                Arc::new(AtomicBool::new(false)),
-            )
-            .collect(),
-        );
-        assert!(matches!(
-            events.last(),
-            Some(ScanEvent::Done { cancelled: false })
-        ));
-        let stale = events
-            .iter()
-            .find_map(|event| match event {
-                ScanEvent::Stale(keys) => Some(keys.clone()),
-                _ => None,
-            })
-            .expect("a finished scan reports its stale excluded keys");
-        assert_eq!(stale, vec![vec!["gone".to_string()]]);
-    }
-
-    #[test]
-    fn cancelled_scans_report_no_stale_exclusions() {
-        let dir = tempfile::tempdir().unwrap();
-        let comparison = FolderComparison::new(
-            FolderOptions {
-                excluded: vec![vec!["gone".to_string()]],
-                ..FolderOptions::default()
-            },
-            Vec::new(),
-            Vec::new(),
-        );
-        let events: Vec<ScanEvent> = block_on(
-            start(
-                comparison,
-                vec![dir.path().to_path_buf(), dir.path().to_path_buf()],
-                Arc::new(AtomicBool::new(true)),
-            )
-            .collect(),
-        );
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, ScanEvent::Stale(_))),
-            "a cancelled walk decides nothing, so it reports no stale keys"
-        );
     }
 
     #[test]

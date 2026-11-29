@@ -2693,10 +2693,6 @@ msgstr "{count} exclusiones añadidas ·"
 msgid "Manage"
 msgstr "Gestionar"
 
-#: crates/meld/src/views/dirdiff/exclusion_panel.rs:63
-msgid "no longer exists"
-msgstr "ya no existe"
-
 #: crates/meld/src/views/dirdiff/exclusion_panel.rs:68
 msgid "Restore"
 msgstr "Restaurar"

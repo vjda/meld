@@ -347,8 +347,6 @@ pub struct DirDiff {
     next_archive: u64,
     /// Row keys hidden in every pane of this tab (S2, S4).
     exclusions: Vec<Vec<String>>,
-    /// Excluded keys the last root scan found missing on disk (S8, S10).
-    stale_exclusions: Vec<Vec<String>>,
     exclusion_undo: Option<ExclusionUndo>,
 }
 
@@ -458,7 +456,6 @@ impl DirDiff {
             archives: (0..n).map(|_| None).collect(),
             next_archive: 1,
             exclusions: Vec::new(),
-            stale_exclusions: Vec::new(),
             exclusion_undo: None,
         };
         tab.update_metrics(shared);
@@ -693,7 +690,6 @@ impl DirDiff {
     fn restore_rows(&mut self, keys: &[Vec<String>], settings: &Settings) -> Task<Message> {
         for key in keys {
             exclusions::restore(&mut self.exclusions, key);
-            exclusions::restore(&mut self.stale_exclusions, key);
         }
         self.exclusion_undo = None;
         self.rescan_after_restore(settings)
@@ -704,14 +700,10 @@ impl DirDiff {
             return Task::none();
         };
         self.exclusions = undo.previous;
-        self.stale_exclusions
-            .retain(|key| self.exclusions.contains(key));
         self.rescan_after_restore(settings)
     }
 
     fn rescan_after_restore(&mut self, settings: &Settings) -> Task<Message> {
-        // Keep known stale labels for the remaining exclusions until the root scan reports (S8).
-        let stale = std::mem::take(&mut self.stale_exclusions);
         if self.exclusions.is_empty() && self.popup == Some(Popup::Exclusions) {
             self.popup = None;
         }
@@ -719,7 +711,6 @@ impl DirDiff {
         // A restore or Undo can replace the scan that is still resolving the mark.
         let pending_mark = self.pending_mark.take();
         let task = self.rescan_keeping_mark();
-        self.stale_exclusions = stale;
         if self.pending_mark.is_none() {
             self.pending_mark = pending_mark;
         }
@@ -739,7 +730,6 @@ impl DirDiff {
     /// Drops the tab's exclusions: the folders it compared changed (S10).
     fn clear_exclusions(&mut self) {
         self.exclusions.clear();
-        self.stale_exclusions.clear();
         self.exclusion_undo = None;
     }
 
@@ -775,7 +765,6 @@ impl DirDiff {
         self.ops.clear();
         self.marked = None;
         self.pending_mark = None;
-        self.stale_exclusions.clear();
         self.model_gen += 1;
         let pane = self.sel.pane.min(self.panes() - 1);
         self.sel = Selection::default();
@@ -873,12 +862,6 @@ impl DirDiff {
                     self.progress.clear();
                 }
                 self.refresh_visible();
-            }
-            ScanEvent::Stale(keys) => {
-                // A folder rescan reports the keys below one folder only.
-                if self.jobs[index].root {
-                    self.stale_exclusions = keys;
-                }
             }
         }
         Task::none()
@@ -2401,7 +2384,6 @@ impl DirDiff {
                 .push(exclusion_panel::below_bar(
                     column![headers, lower],
                     &self.exclusions,
-                    &self.stale_exclusions,
                     open,
                     can_change_exclusions,
                 ))
@@ -3243,7 +3225,6 @@ mod tests {
             archives: vec![None, None],
             next_archive: 1,
             exclusions: Vec::new(),
-            stale_exclusions: Vec::new(),
             exclusion_undo: None,
         };
         (tab, root, child)
@@ -3715,10 +3696,7 @@ mod tests {
     /// Runs the tab's pending root scan to its end, as a real scan does
     /// (S5 restores the mark when the root scan finishes).
     fn finish_scan(tab: &mut DirDiff) {
-        let mut walk = tab.comparison.walk(&tab.roots);
-        let items = walk.by_ref().collect();
-        let stale = walk.stale_exclusions().to_vec();
-        drop(walk);
+        let items = tab.comparison.walk(&tab.roots).collect();
         let job = tab
             .jobs
             .iter()
@@ -3731,7 +3709,6 @@ mod tests {
             ScanEvent::Items(Arc::new(items), String::new()),
             &mut events,
         );
-        let _ = tab.handle_scan(job, ScanEvent::Stale(stale), &mut events);
         let _ = tab.handle_scan(job, ScanEvent::Done { cancelled: false }, &mut events);
     }
 
@@ -4196,7 +4173,7 @@ mod tests {
             assert!(labels.find(note).is_none());
             labels.required("2 exclusions in this comparison");
 
-            let stale = exclusion_key(&["noise"]);
+            let absent = exclusion_key(&["noise"]);
             for (pane, root) in tab.roots.iter().enumerate() {
                 std::fs::rename(
                     root.join("noise"),
@@ -4206,10 +4183,9 @@ mod tests {
             }
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
             finish_scan(&mut tab);
-            assert_eq!(tab.stale_exclusions, [stale.clone()]);
             view.labels(&tab, &shared).required(headline);
             assert_eq!(
-                dispatch(&mut tab, &mut shared, Message::RestoreExclusion(stale)),
+                dispatch(&mut tab, &mut shared, Message::RestoreExclusion(absent)),
                 1
             );
             finish_scan(&mut tab);
@@ -4774,65 +4750,6 @@ mod tests {
         }
 
         #[test]
-        fn restoring_one_entry_keeps_the_other_stale_label_until_the_scan_updates_it() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = marked_tab(dir.path());
-            select(&mut tab, &mut shared, &["keep"], 0);
-            modifiers(&mut tab, &mut shared, Modifiers::COMMAND);
-            select(&mut tab, &mut shared, &["noise"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
-            modifiers(&mut tab, &mut shared, Modifiers::empty());
-            finish_scan(&mut tab);
-            for root in &tab.roots {
-                std::fs::remove_file(root.join("keep")).unwrap();
-                std::fs::remove_file(root.join("noise")).unwrap();
-            }
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
-            finish_scan(&mut tab);
-
-            let view = View::new();
-            let manage = view.labels(&tab, &shared).required("Manage");
-            assert_eq!(view.click(&mut tab, &mut shared, manage.center()), 0);
-            let labels = view.labels(&tab, &shared);
-            assert_eq!(
-                labels
-                    .0
-                    .iter()
-                    .filter(|(text, _)| text == "no longer exists")
-                    .count(),
-                2
-            );
-            let restore = labels.required("Restore");
-            assert_eq!(view.click(&mut tab, &mut shared, restore.center()), 1);
-            assert!(tab.busy());
-            let labels = view.labels(&tab, &shared);
-            labels.required("1 exclusions in this comparison");
-            let remaining = ["keep", "noise"]
-                .into_iter()
-                .find(|name| labels.find(name).is_some())
-                .expect("one excluded path remains listed");
-            assert_eq!(
-                labels
-                    .0
-                    .iter()
-                    .filter(|(text, _)| text == "no longer exists")
-                    .count(),
-                1,
-                "the remaining exclusion keeps its known stale label during the restore scan"
-            );
-
-            for root in &tab.roots {
-                std::fs::write(root.join(remaining), "x").unwrap();
-            }
-            finish_scan(&mut tab);
-            let labels = view.labels(&tab, &shared);
-            labels.required("1 exclusions in this comparison");
-            labels.required(remaining);
-            assert!(labels.find("no longer exists").is_none());
-            assert!(!tab.search_names().contains(&remaining.into()));
-        }
-
-        #[test]
         fn restore_all_stays_visible_and_clickable_with_32_exclusions_in_short_views() {
             let dir = tempfile::tempdir().unwrap();
             let (mut tab, mut shared) = marked_tab(dir.path());
@@ -4931,7 +4848,7 @@ mod tests {
         }
 
         #[test]
-        fn exclusion_panel_shows_stale_paths_and_restores_a_row_or_the_whole_batch() {
+        fn exclusion_panel_keeps_absent_keys_and_restores_a_row_or_the_whole_batch() {
             let dir = tempfile::tempdir().unwrap();
             let (mut tab, mut shared) = marked_tab(dir.path());
             let view = View::new();
@@ -4950,10 +4867,11 @@ mod tests {
             dispatch(&mut tab, &mut shared, Message::Exclude);
             modifiers(&mut tab, &mut shared, Modifiers::empty());
             finish_scan(&mut tab);
-            for root in &tab.roots {
-                std::fs::rename(root.join("gone"), root.join("elsewhere")).unwrap();
+            for (pane, root) in tab.roots.iter().enumerate() {
+                std::fs::rename(root.join("gone"), dir.path().join(format!("moved-{pane}")))
+                    .unwrap();
             }
-            dispatch(&mut tab, &mut shared, Message::Refresh);
+            assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
             finish_scan(&mut tab);
 
             let labels = view.labels(&tab, &shared);
@@ -4964,16 +4882,18 @@ mod tests {
             assert!(title.y >= manage.y + manage.height && title.y - manage.y < 48.0);
             assert!((labels.required("Restore").center_x() - manage.center_x()).abs() < 32.0);
             labels.required("3 exclusions in this comparison");
-            let gone = labels.required("gone");
-            let stale = labels.required("no longer exists");
-            assert!(stale.y > gone.y && stale.y - gone.y < 24.0);
+            labels.required("gone");
+            assert!(
+                labels.find("no longer exists").is_none(),
+                "an absent saved key has no special label"
+            );
             labels.required(&["skip", "deep"].join(std::path::MAIN_SEPARATOR_STR));
             labels.required("Restore all");
 
             for root in &tab.roots {
-                std::fs::rename(root.join("elsewhere"), root.join("gone")).unwrap();
+                std::fs::write(root.join("gone"), "back").unwrap();
             }
-            dispatch(&mut tab, &mut shared, Message::Refresh);
+            assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
             finish_scan(&mut tab);
             assert!(!tab.search_names().contains(&"gone".into()));
             let manage = view.labels(&tab, &shared).required("Manage");
@@ -5252,7 +5172,6 @@ mod tests {
         let mut shared = Shared::for_test();
         let (tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
         assert!(tab.exclusions.is_empty(), "a new tab starts empty (S10)");
-        assert!(tab.stale_exclusions.is_empty());
     }
 
     #[test]
@@ -5289,41 +5208,6 @@ mod tests {
         assert!(tab.comparison.options.excluded.is_empty());
         assert_eq!(tab.jobs.len(), 1, "one restore rescans once (S5)");
         assert_eq!(tab.jobs[0].id, first + 1);
-    }
-
-    #[test]
-    fn a_root_scan_stores_its_stale_exclusions() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tab, roots) = two_folder_fixture(dir.path());
-        tab.exclusions = vec![exclusion_key(&["gone"])];
-        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
-        let _ = tab.start_scan(true);
-        assert!(
-            tab.stale_exclusions.is_empty(),
-            "a new scan clears the stale list (S8)"
-        );
-
-        let id = tab.jobs[0].id;
-        let mut events = Vec::new();
-        let stale = vec![exclusion_key(&["gone"])];
-        let _ = tab.handle_scan(id, ScanEvent::Stale(stale.clone()), &mut events);
-        assert_eq!(tab.stale_exclusions, stale);
-
-        // A folder rescan covers one folder only, so it keeps the list.
-        tab.jobs.push(Job {
-            id: 99,
-            base: tab.tree.root().unwrap(),
-            root: false,
-            cancel: Arc::new(AtomicBool::new(false)),
-            differences: false,
-        });
-        let _ = tab.handle_scan(99, ScanEvent::Stale(Vec::new()), &mut events);
-        assert_eq!(tab.stale_exclusions, stale);
-
-        // A finished job, or one the scan does not know, changes nothing.
-        let _ = tab.handle_scan(1234, ScanEvent::Stale(Vec::new()), &mut events);
-        assert_eq!(tab.stale_exclusions, stale);
-        assert_eq!(tab.roots, roots);
     }
 
     #[test]
@@ -5394,7 +5278,6 @@ mod tests {
         let _scan = tab.update(Message::Exclude, &mut shared, &mut events);
         finish_scan(&mut tab);
         assert_eq!(tab.exclusions, [vec![String::from("pack")]]);
-        assert!(tab.stale_exclusions.is_empty());
         assert!(tab.search_names().contains(&"keep.txt".into()));
 
         let remaining: Vec<_> = tab
@@ -5452,7 +5335,6 @@ mod tests {
         );
         finish_scan(&mut tab);
         assert!(!tab.search_names().contains(&"noise.txt".into()));
-        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
 
         let scan = tab.update(
             Message::Browsed(1, Some(replacement.clone())),
@@ -5465,7 +5347,6 @@ mod tests {
             tab.exclusions.is_empty(),
             "changing a pane's folder clears them (S10)"
         );
-        assert!(tab.stale_exclusions.is_empty());
         finish_scan(&mut tab);
         assert!(
             tab.search_names().contains(&"noise.txt".into()),
@@ -5502,13 +5383,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut tab, roots) = two_folder_fixture(dir.path());
         tab.exclusions = vec![exclusion_key(&["skip"])];
-        tab.stale_exclusions = vec![exclusion_key(&["gone"])];
         let _ = tab.open_archive(0);
         assert!(
             tab.exclusions.is_empty(),
             "opening an archive clears them (S10)"
         );
-        assert!(tab.stale_exclusions.is_empty());
         assert_eq!(tab.shown_path(0), roots[0]);
     }
 }

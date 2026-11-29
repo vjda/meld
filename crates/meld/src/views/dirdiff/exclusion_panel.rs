@@ -1,7 +1,5 @@
 //! The temporary exclusion count and its anchored management panel.
 
-use std::collections::HashSet;
-
 use iced::widget::{column, container, mouse_area, opaque, row, scrollable, stack, text};
 use iced::{Element, Length};
 
@@ -40,13 +38,12 @@ pub(super) fn bar(
 pub(super) fn below_bar<'a>(
     base: impl Into<Element<'a, Message>>,
     excluded: &[Vec<String>],
-    stale: &[Vec<String>],
     open: bool,
     can_change: bool,
 ) -> Element<'a, Message> {
     let mut layers = stack![base.into()];
     if open {
-        let panel = panel(excluded, stale, can_change);
+        let panel = panel(excluded, can_change);
         let layer = container(opaque(panel))
             .padding([4, 12])
             .width(Length::Fill)
@@ -61,19 +58,12 @@ pub(super) fn below_bar<'a>(
     layers.into()
 }
 
-fn panel(
-    excluded: &[Vec<String>],
-    stale: &[Vec<String>],
-    can_change: bool,
-) -> Element<'static, Message> {
-    let stale: HashSet<_> = stale.iter().map(Vec::as_slice).collect();
+fn panel(excluded: &[Vec<String>], can_change: bool) -> Element<'static, Message> {
     let mut entries = column![].spacing(4).width(Length::Fill);
     for key in excluded {
-        let mut path =
-            column![text(key.join(std::path::MAIN_SEPARATOR_STR)).size(14)].width(Length::Fill);
-        if stale.contains(key.as_slice()) {
-            path = path.push(text(tr!("no longer exists")).size(13).style(ui::dim_text));
-        }
+        let path = text(key.join(std::path::MAIN_SEPARATOR_STR))
+            .size(14)
+            .width(Length::Fill);
         entries = entries.push(
             row![
                 path,
