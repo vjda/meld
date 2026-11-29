@@ -202,7 +202,6 @@ mod tests {
                         size: None,
                         mtime: None,
                         mode: None,
-                        identity: None,
                         symlink_target: None,
                     })
                     .collect(),

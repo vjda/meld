@@ -2709,22 +2709,6 @@ msgstr "Exclusiones de esta comparación"
 msgid "Restore all"
 msgstr "Restaurar todas"
 
-#: crates/meld/src/views/dirdiff/delete_warning.rs:28
-msgid "Move to Trash?"
-msgstr "¿Mover a la papelera?"
-
-#: crates/meld/src/views/dirdiff/delete_warning.rs:29
-msgid "Deleting a folder may also delete items not shown in the comparison."
-msgstr "Al borrar una carpeta, también se pueden borrar elementos que no se muestran en la comparación."
-
-#: crates/meld/src/views/dirdiff/delete_warning.rs:37
-msgid "Move to Trash"
-msgstr "Mover a la papelera"
-
-#: crates/meld/src/views/dirdiff/delete_warning.rs:62
-msgid "The selected paths changed or could not be verified. Refresh the comparison and try again."
-msgstr "Las rutas seleccionadas han cambiado o no se han podido verificar. Actualice la comparación y vuelva a intentarlo."
-
 #: crates/meld/src/views/dirdiff/mod.rs:2536
 #, rust-format
 msgid "Identical except for {count} exclusions from this comparison"

@@ -506,33 +506,6 @@ impl FolderOptions {
     }
 }
 
-/// Identity of the entry at a path, without following a final symlink.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EntryIdentity {
-    device: u64,
-    inode: u64,
-    kind: fs::FileType,
-}
-
-impl EntryIdentity {
-    fn from_metadata(meta: &fs::Metadata) -> Self {
-        Self {
-            device: meta.dev(),
-            inode: meta.ino(),
-            kind: meta.file_type(),
-        }
-    }
-
-    pub fn is_dir(self) -> bool {
-        self.kind.is_dir()
-    }
-
-    /// Compare the entry itself. This does not make later pathname operations atomic.
-    pub fn matches(self, path: &Path) -> bool {
-        fs::symlink_metadata(path).is_ok_and(|meta| Self::from_metadata(&meta) == self)
-    }
-}
-
 /// One pane's details for a row
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneStatus {
@@ -548,8 +521,6 @@ pub struct PaneStatus {
     pub mtime: Option<SystemTime>,
     /// `st_mode` (type and permission bits), if the path exists
     pub mode: Option<u32>,
-    /// Identity from the no-follow metadata, if available.
-    pub identity: Option<EntryIdentity>,
     /// The link target if the path is a symlink (shown as
     /// "name ⟶ target")
     pub symlink_target: Option<PathBuf>,
@@ -882,7 +853,6 @@ impl FolderComparison {
             .iter()
             .zip(stats.iter().zip(&lstats))
             .map(|(file, (stat, lstat))| {
-                let identity = lstat.as_ref().map(EntryIdentity::from_metadata);
                 let symlink_target = lstat
                     .as_ref()
                     .filter(|m| m.file_type().is_symlink())
@@ -895,7 +865,6 @@ impl FolderComparison {
                         size: Some(meta.size()),
                         mtime: Some(system_time(meta)),
                         mode: Some(meta.mode()),
-                        identity,
                         symlink_target,
                     },
                     None => PaneStatus {
@@ -905,7 +874,6 @@ impl FolderComparison {
                         size: None,
                         mtime: None,
                         mode: None,
-                        identity,
                         symlink_target,
                     },
                 }

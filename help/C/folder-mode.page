@@ -30,9 +30,8 @@ in more detail.
 </p>
 
 <p>
-When you delete a folder, Meld warns you if exclusions or filters can hide
-items in the comparison. Deleting the folder can also delete items that the
-comparison does not show.
+Filters and exclusions only change what the comparison shows. Copying or
+deleting a folder also affects items hidden in the comparison.
 </p>
 
 

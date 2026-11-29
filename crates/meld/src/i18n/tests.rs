@@ -416,16 +416,6 @@ fn spanish_temporary_exclusions_render_approved_copy() {
         ("Restore all", "Restaurar todas"),
         ("no longer exists", "ya no existe"),
         ("Undo", "Deshacer"),
-        (
-            "Deleting a folder may also delete items not shown in the comparison.",
-            "Al borrar una carpeta, también se pueden borrar elementos que no se muestran en la comparación.",
-        ),
-        ("Move to Trash?", "¿Mover a la papelera?"),
-        ("Move to Trash", "Mover a la papelera"),
-        (
-            "The selected paths changed or could not be verified. Refresh the comparison and try again.",
-            "Las rutas seleccionadas han cambiado o no se han podido verificar. Actualice la comparación y vuelva a intentarlo.",
-        ),
     ] {
         assert_eq!(
             es.lookup("", source),

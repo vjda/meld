@@ -10,7 +10,6 @@
 //! archives open as folders ([`archive`]).
 
 mod archive;
-mod delete_warning;
 mod exclusion_panel;
 mod exclusions;
 mod format;
@@ -32,7 +31,7 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Element, Font, Length, Point, Subscription, Task, Theme};
 use meld_config::{FilterSetting, Settings, StatusColors};
-use meld_files::dirdiff::{EntryIdentity, PaneStatus, Row, RowStatus, ScanIssues};
+use meld_files::dirdiff::{PaneStatus, Row, RowStatus, ScanIssues};
 use meld_files::{
     CompareArgs, CopyOutcome, ExternalEditorSettings, FileOpError, FilterEntry, FilterKind,
     FolderComparison, FolderOptions, State, StatusFilters, TrashError,
@@ -161,21 +160,7 @@ pub enum Op {
         node: NodeId,
         path: PathBuf,
         permanently: bool,
-        expected: Option<EntryIdentity>,
     },
-}
-
-impl Op {
-    fn target_unchanged(&self) -> bool {
-        match self {
-            Self::Delete {
-                path,
-                expected: Some(identity),
-                ..
-            } => identity.matches(path),
-            _ => true,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -241,8 +226,6 @@ pub enum Message {
     ToggleTextFilters,
     OpFinished(u64, OpResult),
     DialogAnswer(bool),
-    DeleteWarningAnswer(u64, bool),
-    DeleteValidationFinished(u64, bool),
     HideBanners,
     /// Type-to-search: start with this text, the entry's text changed, a
     /// key in the entry, and the inactivity timer.
@@ -341,8 +324,6 @@ pub struct DirDiff {
     issues: ScanIssues,
     banners: Banners,
     dialog: Option<Dialog>,
-    delete_warning: Option<delete_warning::Warning>,
-    next_delete_warning: u64,
     popup: Option<Popup>,
     ops: VecDeque<Op>,
     op_running: bool,
@@ -411,7 +392,6 @@ fn provisional_row(roots: &[PathBuf]) -> Row {
                     size: None,
                     mtime: None,
                     mode: None,
-                    identity: None,
                     symlink_target: None,
                 })
                 .collect(),
@@ -459,8 +439,6 @@ impl DirDiff {
             issues: ScanIssues::default(),
             banners: Banners::default(),
             dialog: None,
-            delete_warning: None,
-            next_delete_warning: 0,
             popup: None,
             ops: VecDeque::new(),
             op_running: false,
@@ -795,7 +773,6 @@ impl DirDiff {
         self.banners = Banners::default();
         self.issues = ScanIssues::default();
         self.ops.clear();
-        self.delete_warning = None;
         self.marked = None;
         self.pending_mark = None;
         self.stale_exclusions.clear();
@@ -839,7 +816,6 @@ impl DirDiff {
             return Task::none();
         };
         let paths = row.paths.clone();
-        self.invalidate_delete_warning_for(id);
         self.tree.clear_children(id);
         self.tree.node_mut(id).scanning = true;
         self.refresh_visible();
@@ -856,9 +832,6 @@ impl DirDiff {
             return Task::none();
         };
         let base = self.jobs[index].base;
-        if matches!(event, ScanEvent::Base(_) | ScanEvent::Items(..)) {
-            self.invalidate_delete_warning_for(base);
-        }
         match event {
             ScanEvent::Base(row) => {
                 if self.tree.get(base).is_some() {
@@ -1349,115 +1322,24 @@ impl DirDiff {
     }
 
     fn queue_delete(&mut self) -> Task<Message> {
-        if self.search.is_some()
-            || self.dialog.is_some()
-            || self.delete_warning.is_some()
-            || !self.selection_valid()
-        {
+        if self.search.is_some() || self.dialog.is_some() || !self.selection_valid() {
             return Task::none();
         }
         let pane = self.sel.pane;
-        let targets: Vec<_> = self
-            .selected()
-            .into_iter()
-            .rev()
-            .filter(|&id| Some(id) != self.tree.root())
-            .filter_map(|id| self.tree.row(id).map(|row| (id, row)))
-            .collect();
-        let comparison = &self.comparison;
-        let hides_rows = !self.exclusions.is_empty()
-            || comparison.options.status_filters != StatusFilters::default()
-            || comparison.options.ignore_symlinks
-            || comparison
-                .name_filters
-                .iter()
-                .any(|filter| filter.active && filter.is_valid());
-        let needs_warning = hides_rows
-            && targets.iter().any(|(_, row)| {
-                let status = &row.status.panes[pane];
-                // If no-follow metadata was unavailable, do not bypass the warning for a
-                // possible folder. Validation will reject a batch with any unbound target.
-                status.identity.map_or(status.is_dir, EntryIdentity::is_dir)
-            });
-        let ops = targets.into_iter().map(|(node, row)| Op::Delete {
-            node,
-            path: row.paths[pane].clone(),
-            permanently: false,
-            expected: if needs_warning {
-                row.status.panes[pane].identity
-            } else {
-                None
-            },
-        });
-        if needs_warning {
-            self.delete_warning = Some(delete_warning::Warning {
-                id: self.next_delete_warning,
-                ops: ops.collect(),
-                validating: false,
-            });
-            self.next_delete_warning += 1;
-            Task::none()
-        } else {
-            self.ops.extend(ops);
-            self.run_ops()
-        }
-    }
-
-    fn answer_delete_warning(&mut self, id: u64, yes: bool) -> Task<Message> {
-        // An operation dialog takes priority. A delayed answer can only act on its own warning.
-        let Some(warning) = self
-            .delete_warning
-            .as_mut()
-            .filter(|warning| self.dialog.is_none() && warning.id == id)
-        else {
-            return Task::none();
-        };
-        if !yes {
-            self.delete_warning = None;
-        } else if !warning.validating {
-            warning.validating = true;
-            return warning.validate();
-        }
-        Task::none()
-    }
-
-    fn finish_delete_validation(&mut self, id: u64, valid: bool) -> Task<Message> {
-        let Some(warning) = self
-            .delete_warning
-            .take_if(|warning| warning.id == id && warning.validating)
-        else {
-            return Task::none();
-        };
-        if valid {
-            self.ops.extend(warning.ops);
-            self.run_ops()
-        } else {
-            if self.dialog.is_none() {
-                self.dialog = Some(Dialog::Error {
-                    title: tr!("Error").into(),
-                    message: delete_warning::targets_changed(),
-                });
+        for id in self.selected().into_iter().rev() {
+            if Some(id) == self.tree.root() {
+                continue;
             }
-            Task::none()
+            let Some(row) = self.tree.row(id) else {
+                continue;
+            };
+            self.ops.push_back(Op::Delete {
+                node: id,
+                path: row.paths[pane].clone(),
+                permanently: false,
+            });
         }
-    }
-
-    fn invalidate_delete_warning_for(&mut self, changed: NodeId) {
-        if let Some(warning) = &self.delete_warning
-            && self.tree.get(changed).is_some()
-        {
-            let ancestors = self.tree.with_ancestors(changed);
-            if warning.ops.iter().any(|op| {
-                matches!(op, Op::Delete { node, .. } if ancestors.contains(node)
-                    || self.tree.with_ancestors(*node).contains(&changed))
-            }) {
-                self.delete_warning = None;
-            }
-        }
-    }
-
-    fn has_modal(&self) -> bool {
-        self.dialog.is_some() || self.delete_warning.is_some()
+        self.run_ops()
     }
 
     fn has_pending_file_operations(&self) -> bool {
@@ -1467,7 +1349,6 @@ impl DirDiff {
                 self.dialog,
                 Some(Dialog::ReplaceFolder { .. } | Dialog::DeletePermanently { .. })
             )
-            || self.delete_warning.is_some()
     }
 
     fn run_ops(&mut self) -> Task<Message> {
@@ -1503,14 +1384,6 @@ impl DirDiff {
         self.op_running = false;
         if generation != self.model_gen {
             return self.run_ops();
-        }
-        if let OpResult::Copied {
-            node,
-            outcome: CopyOutcome::File | CopyOutcome::Folder,
-        }
-        | OpResult::Deleted { node, .. } = &result
-        {
-            self.invalidate_delete_warning_for(*node);
         }
         let mut tasks = Vec::new();
         match result {
@@ -1588,10 +1461,13 @@ impl DirDiff {
                     });
                 }
             }
-            Some(Dialog::DeletePermanently { mut op, .. }) => {
-                if yes && let Op::Delete { permanently, .. } = &mut op {
-                    *permanently = true;
-                    self.ops.push_front(op);
+            Some(Dialog::DeletePermanently { op, .. }) => {
+                if yes && let Op::Delete { node, path, .. } = op {
+                    self.ops.push_front(Op::Delete {
+                        node,
+                        path,
+                        permanently: true,
+                    });
                 } else {
                     self.ops.retain(|op| !matches!(op, Op::Delete { .. }));
                 }
@@ -1678,9 +1554,6 @@ impl DirDiff {
                 if generation == self.model_gen {
                     for (id, status) in statuses {
                         if self.tree.get(id).is_some() {
-                            if self.tree.row(id).is_some_and(|row| row.status != status) {
-                                self.invalidate_delete_warning_for(id);
-                            }
                             self.tree.set_status(id, status);
                         }
                     }
@@ -1769,7 +1642,7 @@ impl DirDiff {
                 self.refresh_visible();
             }
             Message::Nav(nav, extend) => {
-                if self.has_modal() {
+                if self.dialog.is_some() {
                     return Task::none();
                 }
                 self.popup = None;
@@ -1935,10 +1808,6 @@ impl DirDiff {
             }
             Message::OpFinished(generation, result) => return self.op_finished(generation, result),
             Message::DialogAnswer(yes) => return self.answer_dialog(yes),
-            Message::DeleteWarningAnswer(id, yes) => return self.answer_delete_warning(id, yes),
-            Message::DeleteValidationFinished(id, valid) => {
-                return self.finish_delete_validation(id, valid);
-            }
             Message::HideBanners => self.banners = Banners::default(),
             Message::SearchStart(text) => return self.start_search(text),
             Message::SearchInput(text) => {
@@ -2010,7 +1879,7 @@ impl DirDiff {
     // --- Type-to-search ---------------------------------------------------
 
     fn start_search(&mut self, text: String) -> Task<Message> {
-        if !self.ready() || self.has_modal() {
+        if !self.ready() || self.dialog.is_some() {
             return Task::none();
         }
         self.popup = None;
@@ -2071,7 +1940,7 @@ impl DirDiff {
         if bindings.customized("stop")
             && *key == Key::Named(Named::Escape)
             && modifiers.is_empty()
-            && !self.has_modal()
+            && self.dialog.is_none()
             && matches!(self.popup, Some(Popup::Filters | Popup::Exclusions))
         {
             self.popup = None;
@@ -2088,13 +1957,6 @@ impl DirDiff {
             return match command {
                 Command::Stop => self.answer_dialog(false),
                 Command::Activate => self.answer_dialog(true),
-                _ => Task::none(),
-            };
-        }
-        if let Some(warning) = &self.delete_warning {
-            return match command {
-                Command::Stop => self.answer_delete_warning(warning.id, false),
-                Command::Activate => self.answer_delete_warning(warning.id, true),
                 _ => Task::none(),
             };
         }
@@ -2528,7 +2390,7 @@ impl DirDiff {
         content = if self.exclusions.is_empty() {
             content.push(headers).push(lower)
         } else {
-            let open = self.popup == Some(Popup::Exclusions) && !self.has_modal();
+            let open = self.popup == Some(Popup::Exclusions) && self.dialog.is_none();
             let can_change_exclusions = !self.has_pending_file_operations();
             content
                 .push(exclusion_panel::bar(
@@ -2571,16 +2433,11 @@ impl DirDiff {
             Some(Popup::Exclusions | Popup::Path { .. }) | None => {}
         }
 
-        if let Some(dialog) = &self.dialog {
-            ui::modal::modal(base, self.dialog_view(dialog), Message::DialogAnswer(false))
-        } else if let Some(warning) = &self.delete_warning {
-            ui::modal::modal(
-                base,
-                warning.view(),
-                Message::DeleteWarningAnswer(warning.id, false),
-            )
-        } else {
-            base
+        match &self.dialog {
+            None => base,
+            Some(dialog) => {
+                ui::modal::modal(base, self.dialog_view(dialog), Message::DialogAnswer(false))
+            }
         }
     }
 
@@ -2880,7 +2737,7 @@ impl DirDiff {
         );
 
         let searching = self.search.is_some();
-        let dialog_open = self.has_modal();
+        let dialog_open = self.dialog.is_some();
         keys::KeyListener::new(
             search::overlay(scroller, self.search.as_ref(), Message::SearchInput),
             move |key, modifiers| {
@@ -3204,11 +3061,8 @@ fn execute(op: Op, other_paths: &[PathBuf]) -> OpResult {
             node,
             ref path,
             permanently,
-            ..
         } => {
-            let result = if !op.target_unchanged() {
-                Err(delete_warning::targets_changed())
-            } else if permanently {
+            let result = if permanently {
                 meld_files::delete_permanently(path).map_err(|e| e.to_string())
             } else {
                 match meld_files::trash_or_confirm(path) {
@@ -3370,8 +3224,6 @@ mod tests {
             issues: ScanIssues::default(),
             banners: Banners::default(),
             dialog: None,
-            delete_warning: None,
-            next_delete_warning: 0,
             popup: None,
             ops: VecDeque::new(),
             op_running: true,
@@ -3595,7 +3447,6 @@ mod tests {
             node,
             path: path.into(),
             permanently: false,
-            expected: None,
         };
         tab.dialog = Some(Dialog::DeletePermanently {
             op: delete("left/file"),
@@ -3792,7 +3643,6 @@ mod tests {
                 node: 3,
                 path: b.join("f"),
                 permanently: true,
-                expected: None,
             },
             &[a.join("f")],
         );
@@ -4475,7 +4325,6 @@ mod tests {
                     node,
                     path: tab.roots[0].join("keep"),
                     permanently: false,
-                    expected: None,
                 }),
             ] {
                 tab.op_running = true;
@@ -4491,64 +4340,20 @@ mod tests {
             }
         }
 
-        #[test]
-        fn t6b_staged_delete_warning_blocks_exclude_until_cancelled() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = delete_warning_fixture(
-                dir.path(),
-                [&["box/hidden", "ordinary"], &[]],
-                &[&["box", "hidden"]],
-            );
-            let view = View::new();
-            select(&mut tab, &mut shared, &["box"], 0);
-            let labels = expect_generic_warning(&mut tab, &mut shared, &view);
-            tab.op_running = false; // Isolate the warning from an active worker.
-            select(&mut tab, &mut shared, &["ordinary"], 0);
-            assert_exclude_message_blocked(&mut tab, &mut shared, &["ordinary"]);
-            let mut events = Vec::new();
-            assert_eq!(
-                tab.command(Command::ExcludeFromComparison, &mut shared, &mut events)
-                    .units(),
-                0
-            );
-            assert!(events.is_empty());
-            assert_eq!(
-                view.click(
-                    &mut tab,
-                    &mut shared,
-                    labels.required("Move to Trash").center()
-                ),
-                1
-            );
-            assert_exclude_message_blocked(&mut tab, &mut shared, &["ordinary"]);
-            let checked = completed_delete_validation(&tab);
-            assert_eq!(
-                view.click(&mut tab, &mut shared, labels.required("Cancel").center()),
-                0
-            );
-            assert_eq!(dispatch(&mut tab, &mut shared, checked), 0);
-            assert!(
-                view.labels(&tab, &shared)
-                    .find(GENERIC_DELETE_WARNING)
-                    .is_none()
-            );
-            assert_trash_paths(&tab, &[]);
-            assert!(matches!(exclude_item(&tab).1, Some(Message::Exclude)));
-            for name in ["box/hidden", "ordinary"] {
-                assert_eq!(
-                    std::fs::read(tab.roots[0].join(name)).unwrap(),
-                    b"keep on disk"
-                );
-            }
-        }
-
         fn tab_with_undo(dir: &Path) -> (DirDiff, Shared) {
-            let (mut tab, mut shared) = delete_warning_fixture(
-                dir,
-                [&["box/hidden", "keep", "noise"], &[]],
-                &[&["box", "hidden"]],
-            );
-            tab.op_running = false; // The delete fixture starts with the runner held.
+            let roots = vec![dir.join("left"), dir.join("right")];
+            std::fs::create_dir_all(roots[0].join("box")).unwrap();
+            std::fs::create_dir(&roots[1]).unwrap();
+            for name in ["box/hidden", "keep", "noise"] {
+                std::fs::write(roots[0].join(name), "keep on disk").unwrap();
+            }
+            let (mut tab, _, _) = folder_fixture(roots);
+            let mut shared = Shared::for_test();
+            tab.exclusions = vec![exclusion_key(&["box", "hidden"])];
+            tab.rebuild_comparison(&shared.settings);
+            dispatch(&mut tab, &mut shared, Message::Refresh);
+            finish_scan(&mut tab);
+            tab.op_running = false;
             tab.sel.set(row_of(&tab, &["noise"]));
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Exclude), 1);
             finish_scan(&mut tab);
@@ -4641,20 +4446,22 @@ mod tests {
             tab.sel.set(node);
             tab.op_running = true;
             let view = View::new();
-            let labels = expect_generic_warning(&mut tab, &mut shared, &view);
-            tab.op_running = false; // Isolate the warning from an active worker.
-            assert_eq!(
-                view.click(
-                    &mut tab,
-                    &mut shared,
-                    labels.required("Move to Trash").center()
-                ),
-                1
-            );
             assert_eq!(
                 dispatch(&mut tab, &mut shared, Message::ToggleExclusions),
                 0
             );
+            let confirmation = Message::OpFinished(
+                tab.model_gen,
+                OpResult::NeedsConfirmation(Op::Delete {
+                    node,
+                    path: tab.roots[0].join("box"),
+                    permanently: false,
+                }),
+            );
+            assert_eq!(dispatch(&mut tab, &mut shared, confirmation), 0);
+            assert!(matches!(tab.dialog, Some(Dialog::DeletePermanently { .. })));
+            assert!(!tab.op_running);
+            assert!(tab.ops.is_empty());
             for action in [
                 Message::RestoreExclusion(exclusion_key(&["box", "hidden"])),
                 Message::RestoreAllExclusions,
@@ -4662,31 +4469,6 @@ mod tests {
             ] {
                 assert_pending_action_blocked(&mut tab, &mut shared, action, Vec::new());
             }
-            assert_eq!(
-                view.click(&mut tab, &mut shared, labels.required("Cancel").center()),
-                0
-            );
-            assert_trash_paths(&tab, &[]);
-            assert!(view.labels(&tab, &shared).find("Restore all").is_some());
-
-            tab.op_running = true;
-            let confirmation = Message::OpFinished(
-                tab.model_gen,
-                OpResult::NeedsConfirmation(Op::Delete {
-                    node,
-                    path: tab.roots[0].join("box"),
-                    permanently: false,
-                    expected: None,
-                }),
-            );
-            assert_eq!(dispatch(&mut tab, &mut shared, confirmation), 0);
-            assert_pending_action_blocked(
-                &mut tab,
-                &mut shared,
-                Message::RestoreAllExclusions,
-                Vec::new(), // The existing modal covers the popover.
-            );
-            assert!(matches!(tab.dialog, Some(Dialog::DeletePermanently { .. })));
             let next_job = tab.next_job;
             assert_eq!(
                 dispatch(&mut tab, &mut shared, Message::DialogAnswer(false)),
@@ -4735,265 +4517,33 @@ mod tests {
             assert!(tab.popup == Some(Popup::Exclusions));
         }
 
-        fn delete_warning_fixture(
-            dir: &Path,
-            names: [&[&str]; 2],
-            excluded: &[&[&str]],
-        ) -> (DirDiff, Shared) {
-            let roots = [dir.join("left"), dir.join("right")];
-            for (root, names) in roots.iter().zip(names) {
-                std::fs::create_dir(root).unwrap();
-                for name in names {
-                    let path = root.join(name);
-                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    std::fs::write(path, "keep on disk").unwrap();
-                }
-            }
-            let (mut tab, _, _) = folder_fixture(roots.to_vec());
-            let mut shared = Shared::for_test();
-            tab.exclusions = excluded.iter().map(|key| exclusion_key(key)).collect();
-            tab.rebuild_comparison(&shared.settings);
-            dispatch(&mut tab, &mut shared, Message::Refresh);
-            finish_scan(&mut tab);
-            (tab, shared)
-        }
-
-        const GENERIC_DELETE_WARNING: &str =
-            "Deleting a folder may also delete items not shown in the comparison.";
-
-        fn expect_generic_warning(tab: &mut DirDiff, shared: &mut Shared, view: &View) -> Labels {
-            assert_eq!(dispatch(tab, shared, Message::Delete), 0);
-            let labels = view.labels(tab, shared);
-            labels.required(GENERIC_DELETE_WARNING);
-            labels.required("Move to Trash?");
-            labels.required("Cancel");
-            labels.required("Move to Trash");
-            assert_eq!(
-                labels
-                    .0
-                    .iter()
-                    .filter(|(label, _)| label == GENERIC_DELETE_WARNING)
-                    .count(),
-                1
-            );
-            assert_trash_paths(tab, &[]);
-            labels
-        }
-
-        fn completed_delete_validation(tab: &DirDiff) -> Message {
-            let warning = tab.delete_warning.as_ref().unwrap();
-            assert!(warning.validating);
-            Message::DeleteValidationFinished(
-                warning.id,
-                delete_warning::valid_targets(&warning.ops),
-            )
-        }
-
         #[test]
-        fn generic_delete_warning_factory_filters_stage_the_original_mixed_batch() {
+        fn folder_delete_uses_existing_queue_with_filters() {
             let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) =
-                delete_warning_fixture(dir.path(), [&[], &["box/keep", "ordinary"]], &[]);
-            tab.name_filters = filters_from(&shared.settings.filename_filters, FilterKind::Shell);
-            tab.rebuild_comparison(&shared.settings);
-            assert!(tab.exclusions.is_empty());
+            let roots = vec![dir.path().join("left"), dir.path().join("right")];
+            std::fs::create_dir(&roots[0]).unwrap();
+            std::fs::create_dir_all(roots[1].join("box")).unwrap();
+            let hidden = roots[1].join("box/.DS_Store");
+            std::fs::write(&hidden, "hidden by the default name filter").unwrap();
+            std::fs::write(roots[1].join("ordinary"), "ordinary file").unwrap();
+            let mut shared = Shared::for_test();
+            let (mut tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
+            finish_scan(&mut tab);
+            tab.op_running = true;
             select(&mut tab, &mut shared, &["box"], 1);
             modifiers(&mut tab, &mut shared, Modifiers::COMMAND);
             select(&mut tab, &mut shared, &["ordinary"], 1);
             modifiers(&mut tab, &mut shared, Modifiers::empty());
 
-            let view = View::new();
-            let labels = expect_generic_warning(&mut tab, &mut shared, &view);
-            let accept =
-                view.click_message(&tab, &shared, labels.required("Move to Trash").center());
-            select(&mut tab, &mut shared, &["box"], 1);
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            assert_trash_paths(&tab, &[]);
-            assert_eq!(dispatch(&mut tab, &mut shared, accept.clone()), 1);
-            assert_eq!(dispatch(&mut tab, &mut shared, accept), 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            view.labels(&tab, &shared).required(GENERIC_DELETE_WARNING);
-            assert_trash_paths(&tab, &[]);
-            let checked = completed_delete_validation(&tab);
-            assert_eq!(dispatch(&mut tab, &mut shared, checked.clone()), 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, checked), 0);
             assert_trash_paths(
                 &tab,
                 &[tab.roots[1].join("ordinary"), tab.roots[1].join("box")],
             );
-            assert!(
-                view.labels(&tab, &shared)
-                    .find(GENERIC_DELETE_WARNING)
-                    .is_none()
-            );
-        }
-
-        #[test]
-        fn delete_warning_rejects_a_replaced_target_before_admitting_the_batch() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = delete_warning_fixture(
-                dir.path(),
-                [&["box/keep", "ordinary"], &[]],
-                &[&["elsewhere"]],
-            );
-            select(&mut tab, &mut shared, &["box"], 0);
-            modifiers(&mut tab, &mut shared, Modifiers::COMMAND);
-            select(&mut tab, &mut shared, &["ordinary"], 0);
-            modifiers(&mut tab, &mut shared, Modifiers::empty());
-
-            let view = View::new();
-            let labels = expect_generic_warning(&mut tab, &mut shared, &view);
-            let original = tab.roots[0].join("ordinary");
-            let moved = tab.roots[0].join("moved-original");
-            std::fs::rename(&original, &moved).unwrap();
-            std::fs::write(&original, "replacement").unwrap();
-            let accept =
-                view.click_message(&tab, &shared, labels.required("Move to Trash").center());
-            let tasks = dispatch(&mut tab, &mut shared, accept);
-
-            assert!(tab.op_running, "the operation runner stays held");
-            assert!(
-                tab.ops.is_empty(),
-                "no part of the batch may enter the queue"
-            );
-            assert_eq!(tasks, 1);
-            let checked = completed_delete_validation(&tab);
-            assert!(matches!(
-                checked,
-                Message::DeleteValidationFinished(_, false)
-            ));
-            assert_eq!(dispatch(&mut tab, &mut shared, checked), 0);
-            assert_trash_paths(&tab, &[]);
             assert!(tab.op_running);
-            let labels = view.labels(&tab, &shared);
-            assert!(labels.find(GENERIC_DELETE_WARNING).is_none());
-            labels.required(
-                "The selected paths changed or could not be verified. Refresh the comparison and try again.",
-            );
-            assert_eq!(std::fs::read_to_string(&original).unwrap(), "replacement");
-            assert_eq!(std::fs::read_to_string(&moved).unwrap(), "keep on disk");
-            assert!(tab.roots[0].join("box/keep").is_file());
-        }
-
-        #[test]
-        fn delete_warning_retains_target_identity_for_trash_and_permanent_fallback() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) =
-                delete_warning_fixture(dir.path(), [&["box/keep"], &[]], &[&["elsewhere"]]);
-            select(&mut tab, &mut shared, &["box"], 0);
-            let view = View::new();
-            let labels = expect_generic_warning(&mut tab, &mut shared, &view);
-            let accept =
-                view.click_message(&tab, &shared, labels.required("Move to Trash").center());
-            assert_eq!(dispatch(&mut tab, &mut shared, accept), 1);
-            let checked = completed_delete_validation(&tab);
-            assert_eq!(dispatch(&mut tab, &mut shared, checked), 0);
-            let target = tab.roots[0].join("box");
-            assert_trash_paths(&tab, std::slice::from_ref(&target));
-            let op = tab.ops.pop_front().unwrap();
-            assert!(op.target_unchanged());
-
-            let moved = tab.roots[0].join("moved-box");
-            std::fs::rename(&target, &moved).unwrap();
-            std::fs::create_dir(&target).unwrap();
-            assert!(!op.target_unchanged());
-            let failure = Message::OpFinished(tab.model_gen, OpResult::NeedsConfirmation(op));
-            assert_eq!(dispatch(&mut tab, &mut shared, failure), 0);
-            view.labels(&tab, &shared).required("Delete Permanently?");
-            tab.op_running = true;
-            assert_eq!(
-                dispatch(&mut tab, &mut shared, Message::DialogAnswer(true)),
-                0
-            );
-            assert_eq!(tab.ops.len(), 1);
-            assert!(matches!(
-                tab.ops[0],
-                Op::Delete {
-                    permanently: true,
-                    ..
-                }
-            ));
-            assert!(!tab.ops[0].target_unchanged());
-            assert!(target.is_dir());
-            assert_eq!(
-                std::fs::read_to_string(moved.join("keep")).unwrap(),
-                "keep on disk"
-            );
-        }
-
-        #[test]
-        fn generic_delete_warning_for_each_omitted_applied_status_group() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) =
-                delete_warning_fixture(dir.path(), [&["box/keep"], &[]], &[]);
-            select(&mut tab, &mut shared, &["box"], 0);
-            let view = View::new();
-            let all = shared.settings.folder_status_filters.clone();
-            for omitted in &all {
-                shared.settings.folder_status_filters = all
-                    .iter()
-                    .filter(|name| *name != omitted)
-                    .cloned()
-                    .collect();
-                tab.rebuild_comparison(&shared.settings);
-                // A setting change does not count until it reaches the comparison.
-                shared.settings.folder_status_filters = all.clone();
-                let labels = expect_generic_warning(&mut tab, &mut shared, &view);
-                assert_eq!(
-                    view.click(&mut tab, &mut shared, labels.required("Cancel").center()),
-                    0
-                );
-                assert_trash_paths(&tab, &[]);
-            }
-        }
-
-        #[test]
-        fn generic_delete_warning_for_ignored_symlinks_without_exclusions() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) =
-                delete_warning_fixture(dir.path(), [&["box/keep"], &[]], &[]);
-            shared.settings.folder_ignore_symlinks = true;
-            tab.rebuild_comparison(&shared.settings);
-            select(&mut tab, &mut shared, &["box"], 0);
-            expect_generic_warning(&mut tab, &mut shared, &View::new());
-        }
-
-        #[test]
-        fn generic_delete_warning_for_an_unrelated_exclusion() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = delete_warning_fixture(
-                dir.path(),
-                [&["box/keep"], &[]],
-                &[&["elsewhere", "missing"]],
-            );
-            select(&mut tab, &mut shared, &["box"], 0);
-            expect_generic_warning(&mut tab, &mut shared, &View::new());
-        }
-
-        #[test]
-        fn generic_delete_warning_skips_content_only_and_unusable_name_filters() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) =
-                delete_warning_fixture(dir.path(), [&["box/keep"], &[]], &[]);
-            tab.name_filters = vec![
-                FilterEntry::new("Inactive", false, "*.log", FilterKind::Shell),
-                FilterEntry::new("Empty", true, " ", FilterKind::Shell),
-            ];
-            tab.apply_text_filters = true;
-            tab.text_filters = vec![FilterEntry::new("Content", true, "keep", FilterKind::Regex)];
-            tab.rebuild_comparison(&shared.settings);
-            // Unapplied Preferences are not evidence that the comparison hides rows.
-            shared.settings.folder_ignore_symlinks = true;
-            shared.settings.folder_status_filters.clear();
-            select(&mut tab, &mut shared, &["box"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            assert_trash_paths(&tab, &[tab.roots[0].join("box")]);
-            assert!(
-                View::new()
-                    .labels(&tab, &shared)
-                    .find("Move to Trash?")
-                    .is_none()
-            );
+            assert!(tab.dialog.is_none());
+            assert!(hidden.is_file());
+            assert!(tab.roots[1].join("ordinary").is_file());
         }
 
         fn assert_trash_paths(tab: &DirDiff, paths: &[PathBuf]) {
@@ -5006,192 +4556,38 @@ mod tests {
         }
 
         #[test]
-        fn delete_warning_preserves_nested_target_order_and_skips_the_root() {
+        fn ordinary_delete_permanent_fallback_preserves_queued_copy() {
             let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) =
-                delete_warning_fixture(dir.path(), [&["box/sub/keep"], &[]], &[&["elsewhere"]]);
-            let parent = row_of(&tab, &["box"]);
-            if !tab.tree.node(parent).expanded {
-                dispatch(&mut tab, &mut shared, Message::ToggleExpand(parent));
-            }
-            let root = tab.tree.root().unwrap();
-            dispatch(&mut tab, &mut shared, Message::RowPressed(0, root));
-            modifiers(&mut tab, &mut shared, Modifiers::COMMAND);
-            select(&mut tab, &mut shared, &["box"], 0);
-            select(&mut tab, &mut shared, &["box", "sub"], 0);
-            modifiers(&mut tab, &mut shared, Modifiers::empty());
-            let view = View::new();
-            let labels = expect_generic_warning(&mut tab, &mut shared, &view);
-            assert_eq!(
-                view.click(
-                    &mut tab,
-                    &mut shared,
-                    labels.required("Move to Trash").center()
-                ),
-                1
-            );
-            let checked = completed_delete_validation(&tab);
-            assert_eq!(dispatch(&mut tab, &mut shared, checked), 0);
-            assert_trash_paths(
-                &tab,
-                &[tab.roots[0].join("box/sub"), tab.roots[0].join("box")],
-            );
-        }
-
-        #[test]
-        fn delete_warning_does_not_treat_files_or_symlinks_as_directories() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = delete_warning_fixture(
-                dir.path(),
-                [&["ordinary"], &["right-only/keep"]],
-                &[&["elsewhere"]],
-            );
-            let target = dir.path().join("link-target");
-            std::fs::create_dir(&target).unwrap();
-            let link = tab.roots[0].join("link");
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
-            finish_scan(&mut tab);
-            // A failed read_link affects the label, not the link's no-follow kind.
-            let node = row_of(&tab, &["link"]);
-            let mut status = tab.tree.row(node).unwrap().status.clone();
-            assert!(status.panes[0].symlink_target.take().is_some());
-            tab.tree.set_status(node, status);
-            select(&mut tab, &mut shared, &["link"], 0);
+            let (mut tab, mut shared) = tab_with_undo(dir.path());
+            tab.op_running = true;
+            select(&mut tab, &mut shared, &["keep"], 0);
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            assert_trash_paths(&tab, std::slice::from_ref(&link));
-            select(&mut tab, &mut shared, &["right-only"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            assert_trash_paths(&tab, std::slice::from_ref(&link));
-            select(&mut tab, &mut shared, &["ordinary"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            assert_trash_paths(&tab, &[link, tab.roots[0].join("ordinary")]);
-            assert!(
-                View::new()
-                    .labels(&tab, &shared)
-                    .find("Move to Trash?")
-                    .is_none()
-            );
-        }
-
-        #[test]
-        fn delete_warning_invalidates_old_answers_on_model_change() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) =
-                delete_warning_fixture(dir.path(), [&["box/hidden"], &[]], &[&["box", "hidden"]]);
-            let view = View::new();
-            select(&mut tab, &mut shared, &["box"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            let labels = view.labels(&tab, &shared);
-            let accept =
-                view.click_message(&tab, &shared, labels.required("Move to Trash").center());
-            assert_eq!(dispatch(&mut tab, &mut shared, accept.clone()), 1);
-            let checked = completed_delete_validation(&tab);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Refresh), 1);
-            assert!(
-                view.labels(&tab, &shared)
-                    .find(GENERIC_DELETE_WARNING)
-                    .is_none()
-            );
-            finish_scan(&mut tab);
-            select(&mut tab, &mut shared, &["box"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, accept), 0);
-            let labels = view.labels(&tab, &shared);
-            labels.required(GENERIC_DELETE_WARNING);
-            assert_eq!(
-                view.click(
-                    &mut tab,
-                    &mut shared,
-                    labels.required("Move to Trash").center()
-                ),
-                1
-            );
-            assert_eq!(dispatch(&mut tab, &mut shared, checked), 0);
-            assert_trash_paths(&tab, &[]);
-
-            let checked = completed_delete_validation(&tab);
-            let node = row_of(&tab, &["box"]);
-            let finished = Message::OpFinished(
-                tab.model_gen,
-                OpResult::Deleted {
-                    node,
-                    still_present: false,
-                },
-            );
-            assert_eq!(dispatch(&mut tab, &mut shared, finished), 1);
-            assert_eq!(dispatch(&mut tab, &mut shared, checked), 0);
-            assert!(
-                view.labels(&tab, &shared)
-                    .find(GENERIC_DELETE_WARNING)
-                    .is_none()
-            );
-            assert_trash_paths(&tab, &[]);
-        }
-
-        #[test]
-        fn delete_warning_cancel_preserves_ordinary_delete_copy_and_fallback() {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut tab, mut shared) = delete_warning_fixture(
-                dir.path(),
-                [&["box/hidden", "ordinary"], &[]],
-                &[&["box", "hidden"]],
-            );
-            let view = View::new();
-            select(&mut tab, &mut shared, &["ordinary"], 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            assert_trash_paths(&tab, &[tab.roots[0].join("ordinary")]);
-            assert!(
-                view.labels(&tab, &shared)
-                    .find(GENERIC_DELETE_WARNING)
-                    .is_none()
-            );
+            assert_trash_paths(&tab, &[tab.roots[0].join("keep")]);
             select(&mut tab, &mut shared, &["box"], 0);
             assert_eq!(dispatch(&mut tab, &mut shared, Message::Copy(1)), 0);
-            assert!(
-                view.labels(&tab, &shared)
-                    .find(GENERIC_DELETE_WARNING)
-                    .is_none()
-            );
+            assert!(tab.dialog.is_none());
             assert!(
                 matches!(&tab.ops[1], Op::Copy { src, dst, replace: false, .. }
                 if *src == tab.roots[0].join("box") && *dst == tab.roots[1].join("box"))
             );
-            assert_eq!(dispatch(&mut tab, &mut shared, Message::Delete), 0);
-            let labels = view.labels(&tab, &shared);
-            labels.required(GENERIC_DELETE_WARNING);
-            let cancel = view.click_message(&tab, &shared, labels.required("Cancel").center());
-            assert_eq!(tab.ops.len(), 2);
 
-            // A trash failure from unrelated work takes priority over the warning.
             let trash = tab.ops.pop_front().unwrap();
             let failure = Message::OpFinished(tab.model_gen, OpResult::NeedsConfirmation(trash));
             assert_eq!(dispatch(&mut tab, &mut shared, failure), 0);
-            assert_eq!(dispatch(&mut tab, &mut shared, cancel.clone()), 0);
+            let view = View::new();
             let labels = view.labels(&tab, &shared);
             labels.required("Delete Permanently?");
-            assert!(labels.find(GENERIC_DELETE_WARNING).is_none());
-            let permanent = view.click_message(
-                &tab,
-                &shared,
-                labels.required("Delete Permanently").center(),
-            );
+            let permanent = labels.required("Delete Permanently");
             tab.op_running = true;
-            assert_eq!(dispatch(&mut tab, &mut shared, permanent), 0);
-            view.labels(&tab, &shared).required(GENERIC_DELETE_WARNING);
-            assert_eq!(dispatch(&mut tab, &mut shared, cancel), 0);
-            assert!(
-                view.labels(&tab, &shared)
-                    .find(GENERIC_DELETE_WARNING)
-                    .is_none()
-            );
+            assert_eq!(view.click(&mut tab, &mut shared, permanent.center()), 0);
+            assert!(tab.dialog.is_none());
             assert_eq!(tab.ops.len(), 2);
             assert!(
-                matches!(&tab.ops[0], Op::Delete { path, permanently: true, .. } if *path == tab.roots[0].join("ordinary"))
+                matches!(&tab.ops[0], Op::Delete { path, permanently: true, .. } if *path == tab.roots[0].join("keep"))
             );
             assert!(matches!(&tab.ops[1], Op::Copy { replace: false, .. }));
             assert_eq!(
-                std::fs::read_to_string(tab.roots[0].join("ordinary")).unwrap(),
+                std::fs::read_to_string(tab.roots[0].join("keep")).unwrap(),
                 "keep on disk"
             );
         }
@@ -6031,7 +5427,6 @@ mod tests {
             tab.ops.is_empty(),
             "an excluded directory must not be queued for deletion from the surviving file row"
         );
-        assert!(tab.delete_warning.is_none());
         assert!(
             remaining.is_empty(),
             "all rows with the excluded key must be hidden"
