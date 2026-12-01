@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use iced::futures::{Stream, StreamExt};
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, stack, text, tooltip,
@@ -712,10 +713,15 @@ impl DirDiff {
         self.tree.node_mut(root).scanning = true;
         self.refresh_visible();
         let roots = self.roots.clone();
-        self.spawn_job(root, roots, true)
+        Task::stream(self.spawn_job(root, roots, true))
     }
 
-    fn spawn_job(&mut self, base: NodeId, roots: Vec<PathBuf>, root: bool) -> Task<Message> {
+    fn spawn_job(
+        &mut self,
+        base: NodeId,
+        roots: Vec<PathBuf>,
+        root: bool,
+    ) -> impl Stream<Item = Message> + use<> {
         let id = self.next_job;
         self.next_job += 1;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -726,10 +732,19 @@ impl DirDiff {
             cancel: cancel.clone(),
             differences: false,
         });
-        Task::run(
-            scan::start(self.comparison.clone(), roots, cancel),
-            move |event| Message::Scan(id, event),
-        )
+        let mut comparison = self.comparison.clone();
+        if !root && !comparison.options.excluded.is_empty() {
+            // A nested walk starts at this folder, not the comparison root.
+            let prefix = self.tree.key(base);
+            comparison.options.excluded.retain_mut(|key| {
+                if key.len() <= prefix.len() || !key.starts_with(&prefix) {
+                    return false;
+                }
+                key.drain(..prefix.len());
+                true
+            });
+        }
+        scan::start(comparison, roots, cancel).map(move |event| Message::Scan(id, event))
     }
 
     /// Rescans one folder row (`recursively_update()`).
@@ -741,7 +756,7 @@ impl DirDiff {
         self.tree.clear_children(id);
         self.tree.node_mut(id).scanning = true;
         self.refresh_visible();
-        self.spawn_job(id, paths, false)
+        Task::stream(self.spawn_job(id, paths, false))
     }
 
     fn handle_scan(
@@ -3718,6 +3733,68 @@ mod tests {
             tr!("Exclude from this comparison ({count})", count = 0)
         );
         assert!(message.is_none(), "nothing selected disables the item (S3)");
+    }
+
+    #[test]
+    fn nested_scan_keeps_exclusions_relative_to_the_comparison_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        for (pane, root) in roots.iter().enumerate() {
+            std::fs::create_dir_all(root.join("box")).unwrap();
+            for path in ["twin", "box/gone", "box/twin", "box/keep"] {
+                std::fs::write(root.join(path), pane.to_string()).unwrap();
+            }
+        }
+        let mut shared = Shared::for_test();
+        let (mut tab, _) = DirDiff::new(roots.clone(), Vec::new(), false, &mut shared);
+        finish_scan(&mut tab);
+        let mut events = Vec::new();
+        let folder = row_of(&tab, &["box"]);
+        if !tab.tree.node(folder).expanded {
+            let _ = tab.update(Message::ToggleExpand(folder), &mut shared, &mut events);
+        }
+        for key in [&["twin"][..], &["box", "gone"][..]] {
+            tab.sel.set(row_of(&tab, key));
+            let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+            finish_scan(&mut tab);
+        }
+        let visible = |tab: &DirDiff, relative: &str| {
+            let path = roots[0].join(relative);
+            tab.visible_ids.iter().any(|&id| {
+                tab.tree
+                    .row(id)
+                    .is_some_and(|row| row.paths.contains(&path))
+            })
+        };
+        let children = |tab: &DirDiff| {
+            (
+                visible(tab, "box/gone"),
+                visible(tab, "box/twin"),
+                visible(tab, "box/keep"),
+            )
+        };
+        assert_eq!(children(&tab), (false, true, true), "full scan control");
+        assert!(!visible(&tab, "twin"));
+
+        let folder = row_of(&tab, &["box"]);
+        let paths = tab.tree.row(folder).unwrap().paths.clone();
+        let scan = tab.spawn_job(folder, paths, false);
+        assert!(!tab.jobs[0].root);
+        for message in iced::futures::executor::block_on(scan.collect::<Vec<_>>()) {
+            let _ = tab.update(message, &mut shared, &mut events);
+        }
+        assert!(tab.jobs.is_empty());
+        assert!(!visible(&tab, "twin"));
+        assert_eq!(
+            tab.exclusions,
+            [exclusion_key(&["twin"]), exclusion_key(&["box", "gone"])]
+        );
+        assert_eq!(tab.comparison.options.excluded, tab.exclusions);
+        assert_eq!(
+            children(&tab),
+            (false, true, true),
+            "nested scan visibility (excluded child, same-named sibling, control)"
+        );
     }
 
     #[test]
