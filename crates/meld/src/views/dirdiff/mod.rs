@@ -654,11 +654,7 @@ impl DirDiff {
         self.start_scan(true)
     }
 
-    /// Restores only the stored keys and rescans the comparison.
-    fn restore_rows(&mut self, keys: &[Vec<String>], settings: &Settings) -> Task<Message> {
-        for key in keys {
-            exclusions::restore(&mut self.exclusions, key);
-        }
+    fn rescan_after_restore(&mut self, settings: &Settings) -> Task<Message> {
         if self.exclusions.is_empty() && self.popup == Some(Popup::Exclusions) {
             self.popup = None;
         }
@@ -1674,13 +1670,14 @@ impl DirDiff {
             }
             Message::RestoreExclusion(key) => {
                 if self.exclusions.contains(&key) {
-                    return self.restore_rows(&[key], &shared.settings);
+                    exclusions::restore(&mut self.exclusions, &key);
+                    return self.rescan_after_restore(&shared.settings);
                 }
             }
             Message::RestoreAllExclusions => {
                 if !self.exclusions.is_empty() {
-                    let keys = self.exclusions.clone();
-                    return self.restore_rows(&keys, &shared.settings);
+                    self.exclusions.clear();
+                    return self.rescan_after_restore(&shared.settings);
                 }
             }
             Message::ClosePopup => self.popup = None,
@@ -3659,8 +3656,9 @@ mod tests {
     }
 
     #[test]
-    fn the_exclusion_item_counts_the_stored_keys() {
+    fn exclusion_menu_counts_keys_and_excluding_rescans_once() {
         let dir = tempfile::tempdir().unwrap();
+        let mut shared = Shared::for_test();
         let mut tab = exclusion_tab(dir.path(), &["skip", "noise.log"], Some(("skip", "deep")));
         let skip = row_of(&tab, &["skip"]);
         tab.tree.set_expanded(skip, true);
@@ -3681,6 +3679,22 @@ mod tests {
             matches!(message, Some(Message::Exclude)),
             "the item runs the action with no confirmation (S1)"
         );
+
+        tab.sel.select_all(&visible);
+        assert_eq!(
+            visible.len(),
+            4,
+            "the fixture shows the root, the folder, its child and the file"
+        );
+
+        let mut events = Vec::new();
+        let _ = tab.update(message.unwrap(), &mut shared, &mut events);
+        assert_eq!(
+            tab.exclusions,
+            [exclusion_key(&["skip"]), exclusion_key(&["noise.log"])],
+            "the root leaves and the folder absorbs its child (S3, S4)"
+        );
+        assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
     }
 
     #[test]
@@ -3707,35 +3721,10 @@ mod tests {
     }
 
     #[test]
-    fn excluding_rows_stores_one_key_per_row_and_rescans_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut shared = Shared::for_test();
-        let mut tab = exclusion_tab(dir.path(), &["skip", "noise.log"], Some(("skip", "deep")));
-        let skip = row_of(&tab, &["skip"]);
-        tab.tree.set_expanded(skip, true);
-        tab.refresh_visible();
-        let visible = tab.visible_ids.clone();
-        tab.sel.select_all(&visible);
-        assert_eq!(
-            visible.len(),
-            4,
-            "the fixture shows the root, the folder, its child and the file"
-        );
-
-        let mut events = Vec::new();
-        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
-        assert_eq!(
-            tab.exclusions,
-            [exclusion_key(&["skip"]), exclusion_key(&["noise.log"])],
-            "the root leaves and the folder absorbs its child (S3, S4)"
-        );
-        assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
-    }
-
-    #[test]
-    fn t17_excluding_the_cursor_uses_the_normal_root_fallback() {
+    fn excluding_a_row_uses_normal_cursor_fallback_and_mark_reset() {
         let dir = tempfile::tempdir().unwrap();
         let (mut tab, mut shared) = marked_tab(dir.path());
+        tab.marked = Some((row_of(&tab, &["noise"]), 1));
         tab.sel.set(row_of(&tab, &["keep"]));
 
         let mut events = Vec::new();
@@ -3746,19 +3735,6 @@ mod tests {
             tab.tree.root(),
             "use the normal scan fallback"
         );
-    }
-
-    #[test]
-    fn t17_excluding_a_row_uses_normal_mark_reset() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tab, mut shared) = marked_tab(dir.path());
-        let keep = row_of(&tab, &["keep"]);
-        tab.marked = Some((keep, 1));
-        tab.sel.set(row_of(&tab, &["skip"]));
-
-        let mut events = Vec::new();
-        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
-        finish_scan(&mut tab);
         assert!(tab.marked.is_none(), "use the normal scan mark reset");
     }
 
@@ -4667,7 +4643,8 @@ mod tests {
     fn excluding_rows_absorbs_the_keys_and_rescans_once() {
         let dir = tempfile::tempdir().unwrap();
         let (mut tab, _) = two_folder_fixture(dir.path());
-        let shared = Shared::for_test();
+        tab.op_running = false;
+        let mut shared = Shared::for_test();
         let first = tab.next_job;
         let _ = tab.exclude_rows(
             &[exclusion_key(&["skip"]), exclusion_key(&["skip", "deep"])],
@@ -4678,7 +4655,12 @@ mod tests {
         assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
         assert_eq!(tab.jobs[0].id, first);
 
-        let _ = tab.restore_rows(&[exclusion_key(&["skip"])], &shared.settings);
+        let mut events = Vec::new();
+        let _ = tab.update(
+            Message::RestoreExclusion(exclusion_key(&["skip"])),
+            &mut shared,
+            &mut events,
+        );
         assert!(tab.exclusions.is_empty());
         assert!(tab.comparison.options.excluded.is_empty());
         assert_eq!(tab.jobs.len(), 1, "one restore rescans once (S5)");

@@ -75,14 +75,17 @@ mod tests {
     }
 
     #[test]
-    fn absorb_adds_one_key() {
+    fn absorb_adds_each_key_once() {
+        let file = key(&["noise.log"]);
         let mut excluded = Vec::new();
-        absorb(&mut excluded, &key(&["noise.log"]));
-        assert_eq!(excluded, [key(&["noise.log"])]);
+        absorb(&mut excluded, &file);
+        assert_eq!(excluded, [file.clone()]);
+        absorb(&mut excluded, &file);
+        assert_eq!(excluded, [file.clone()]);
 
-        let mut excluded = vec![key(&["noise.log"])];
-        absorb(&mut excluded, &key(&["build", "cache"]));
-        assert_eq!(excluded, [key(&["noise.log"]), key(&["build", "cache"])]);
+        let child = key(&["build", "cache"]);
+        absorb(&mut excluded, &child);
+        assert_eq!(excluded, [file, child]);
     }
 
     #[test]
@@ -127,53 +130,32 @@ mod tests {
     }
 
     #[test]
-    fn absorb_never_stores_duplicates() {
-        let mut excluded = Vec::new();
-        absorb(&mut excluded, &key(&["noise.log"]));
-        absorb(&mut excluded, &key(&["noise.log"]));
-        assert_eq!(excluded, [key(&["noise.log"])]);
-
-        let mut excluded = vec![key(&["noise.log"]), key(&["noise.log"])];
-        absorb(&mut excluded, &key(&["noise.log"]));
-        assert_eq!(excluded, [key(&["noise.log"])]);
+    fn absorb_removes_existing_duplicates() {
+        let file = key(&["noise.log"]);
+        let mut excluded = vec![file.clone(), file.clone()];
+        absorb(&mut excluded, &file);
+        assert_eq!(excluded, [file]);
     }
 
     #[test]
-    fn top_level_counts_only_the_stored_keys() {
-        let keys = [key(&["skip", "deep"]), key(&["skip"]), key(&["noise.log"])];
-        assert_eq!(
-            top_level(&keys),
-            [key(&["skip"]), key(&["noise.log"])],
-            "N counts the keys the action stores (S1, S4)"
-        );
-    }
-
-    #[test]
-    fn top_level_drops_the_root_key() {
-        let keys = [Vec::new(), key(&["noise.log"])];
-        assert_eq!(
-            top_level(&keys),
-            [key(&["noise.log"])],
-            "the root is never excluded (S3)"
-        );
-        assert!(
-            top_level(&[Vec::new()]).is_empty(),
-            "only the root leaves no key to store (S3)"
-        );
-    }
-
-    #[test]
-    fn top_level_keeps_a_folder_over_its_selected_children() {
-        let keys = [
-            key(&["skip"]),
-            key(&["skip", "deep"]),
-            key(&["skip", "deeper"]),
-        ];
-        assert_eq!(
-            top_level(&keys),
-            [key(&["skip"])],
-            "a folder and its selected children store the folder (S4)"
-        );
+    fn top_level_ignores_roots_and_keeps_folders_over_children() {
+        let folder = key(&["skip"]);
+        let child = key(&["skip", "deep"]);
+        let file = key(&["noise.log"]);
+        for (keys, expected) in [
+            (
+                vec![child.clone(), folder.clone(), file.clone()],
+                vec![folder.clone(), file.clone()],
+            ),
+            (vec![vec![], file.clone()], vec![file]),
+            (vec![vec![]], vec![]),
+            (
+                vec![folder.clone(), child, key(&["skip", "deeper"])],
+                vec![folder],
+            ),
+        ] {
+            assert_eq!(top_level(&keys), expected, "selected keys: {keys:?}");
+        }
     }
 
     #[test]
