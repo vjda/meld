@@ -735,21 +735,6 @@ fn system_time(meta: &fs::Metadata) -> SystemTime {
     }
 }
 
-/// An alias can resolve to a distinct hard link with the same inode.
-fn has_unexcluded_hard_link(
-    listed: &HashMap<String, u64>,
-    name: &str,
-    meta: &fs::Metadata,
-) -> bool {
-    if meta.is_dir() || meta.nlink() < 2 {
-        return false;
-    }
-    let name = name.to_lowercase();
-    listed
-        .iter()
-        .any(|(other, ino)| *ino == meta.ino() && other.to_lowercase().nfc().eq(name.nfc()))
-}
-
 /// A folder comparison: options, filters and a result cache
 ///
 /// Cloning is cheap and shares the cache, so a clone can be moved to a
@@ -1161,6 +1146,13 @@ impl FolderComparison {
         if cancelled() {
             return None;
         }
+        // If a remaining directory entry shares the inode, metadata cannot
+        // identify which name the filesystem resolved. Keep that pane available.
+        let listed_inodes: Vec<HashSet<_>> = disk_names
+            .iter()
+            .flatten()
+            .map(|names| names.values().copied().collect())
+            .collect();
         let mut children = Vec::new();
         for ((names, exclusion_name_index, missing), is_dir) in rows {
             if cancelled() {
@@ -1176,7 +1168,7 @@ impl FolderComparison {
                         && !listed.contains_key(name)
                         && let Ok(meta) = fs::symlink_metadata(&paths[pane])
                         && excluded_entries[pane].contains(&(meta.dev(), meta.ino()))
-                        && !has_unexcluded_hard_link(listed, name, &meta)
+                        && !listed_inodes[pane].contains(&meta.ino())
                     {
                         blocked.push(pane);
                     }
@@ -2020,30 +2012,44 @@ mod tests {
             fs::create_dir(root).unwrap();
         }
         fs::write(roots[0].join("Pack"), "left").unwrap();
-        fs::hard_link(roots[0].join("Pack"), roots[0].join("Link")).unwrap();
-        fs::write(roots[1].join("link"), "right").unwrap();
+        let links = [
+            ("Link", "link"),
+            ("Σ", "ς"),
+            ("other-σ", "other-ς"),
+            ("Straße", "STRASSE"),
+        ];
+        for (listed, alias) in links {
+            fs::hard_link(roots[0].join("Pack"), roots[0].join(listed)).unwrap();
+            fs::write(roots[1].join(alias), "right").unwrap();
+        }
 
         let comparison = excluded_comparison(&[&["Pack"]], StatusFilters::default());
         let scan = comparison.walk(&roots).next().unwrap().scan;
-        let listed = scan
-            .children
-            .iter()
-            .find(|row| row.names[0] == "Link")
-            .unwrap();
-        assert!(listed.status.panes[0].exists);
-        assert!(listed.path(0).is_some());
-        let peer = scan
-            .children
-            .iter()
-            .find(|row| row.names[1] == "link")
-            .unwrap();
-        let alias = roots[0].join("link");
+        let actual = links.map(|(listed, alias)| {
+            let listed = scan
+                .children
+                .iter()
+                .find(|row| row.names[0] == listed)
+                .unwrap();
+            assert!(listed.status.panes[0].exists);
+            assert!(listed.path(0).is_some());
+            let peer = scan
+                .children
+                .iter()
+                .find(|row| row.names[1] == alias)
+                .unwrap();
+            let path = roots[0].join(alias);
+            (
+                alias,
+                peer.path(0) == Some(&path),
+                peer.status.panes[0].exists,
+            )
+        });
+        let expected = links.map(|(_, alias)| (alias, true, roots[0].join(alias).exists()));
         assert_eq!(
-            peer.path(0),
-            Some(&alias),
-            "a distinct hard link must remain available"
+            actual, expected,
+            "distinct hard-link paths must remain available"
         );
-        assert_eq!(peer.status.panes[0].exists, alias.exists());
     }
 
     #[test]
