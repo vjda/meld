@@ -4805,15 +4805,8 @@ mod tests {
             std::fs::create_dir_all(root).unwrap();
         }
         let mut shared = Shared::for_test();
-        let (tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
+        let (mut tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
         assert!(tab.exclusions.is_empty(), "a new tab starts empty (S10)");
-    }
-
-    #[test]
-    fn folder_options_scan_with_the_tab_exclusions() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tab, _) = two_folder_fixture(dir.path());
-        let shared = Shared::for_test();
         assert!(tab.folder_options(&shared.settings).excluded.is_empty());
         tab.exclusions = vec![exclusion_key(&["noise"]), exclusion_key(&["skip", "deep"])];
         assert_eq!(
@@ -4934,35 +4927,21 @@ mod tests {
     }
 
     #[test]
-    fn mixed_kind_rows_remain_separate_without_exclusions() {
-        let dir = tempfile::tempdir().unwrap();
-        let (tab, _, folder, file) = mixed_kind_rows_fixture(dir.path(), "pack");
-        let rows: Vec<_> = tab
-            .visible_ids
-            .iter()
-            .filter_map(|&id| tab.tree.row(id))
-            .filter(|row| row.paths[0] == folder && row.paths[1] == file)
-            .map(|row| row.is_dir)
-            .collect();
-        assert_eq!(rows, [true, false]);
-    }
-
-    #[test]
     fn mixed_kind_exclusion_cannot_queue_the_hidden_directory() {
         let dir = tempfile::tempdir().unwrap();
         let (mut tab, mut shared, folder, file) = mixed_kind_rows_fixture(dir.path(), "pack");
-        let folder_id = tab
+        let rows: Vec<_> = tab
             .visible_ids
             .iter()
-            .copied()
-            .find(|&id| {
-                tab.tree
-                    .row(id)
-                    .is_some_and(|row| row.is_dir && row.paths[0] == folder)
-            })
-            .expect("the directory row is visible before exclusion");
+            .filter_map(|&id| Some((id, tab.tree.row(id)?)))
+            .filter(|(_, row)| row.paths[0] == folder && row.paths[1] == file)
+            .map(|(id, row)| (id, row.is_dir))
+            .collect();
+        let [(folder_id, true), (_, false)] = rows.as_slice() else {
+            panic!("expected separate directory and file rows before exclusion: {rows:?}");
+        };
         tab.sel.pane = 0;
-        tab.sel.set(folder_id);
+        tab.sel.set(*folder_id);
         let mut events = Vec::new();
         let _scan = tab.update(Message::Exclude, &mut shared, &mut events);
         finish_scan(&mut tab);

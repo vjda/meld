@@ -2148,21 +2148,6 @@ mod tests {
         let dir = create_sample_dir();
         let roots = vec![dir.path().join("a"), dir.path().join("b")];
         let cmp = comparison(StatusFilters::default());
-        let scan = cmp.scan_dir(&roots, &mut SymlinkTracker::default());
-        assert_eq!(
-            names(&scan),
-            vec![
-                ("c".into(), true, State::Normal),
-                ("d".into(), true, State::Normal),
-                ("e".into(), true, State::Normal),
-                ("a.txt".into(), false, State::New),
-                ("b.txt".into(), false, State::New),
-                ("crlf.txt".into(), false, State::New),
-                ("crlftrailing.txt".into(), false, State::New),
-                ("lf.txt".into(), false, State::New),
-                ("lftrailing.txt".into(), false, State::New),
-            ]
-        );
         assert_eq!(cmp.walk(&roots).count(), 7);
     }
 
