@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -511,10 +511,23 @@ pub struct Row {
     pub exclusion_name_index: usize,
     /// The entry's path in each pane
     pub paths: Vec<PathBuf>,
+    /// Panes whose synthesized paths resolve through an excluded entry.
+    pub blocked_panes: Vec<usize>,
     /// Whether this is a folder row (listed as a folder in some pane)
     pub is_dir: bool,
     /// The row's state
     pub status: RowStatus,
+}
+
+impl Row {
+    /// The pane path, including a missing target, unless it aliases an exclusion.
+    pub fn path(&self, pane: usize) -> Option<&PathBuf> {
+        if self.blocked_panes.contains(&pane) {
+            None
+        } else {
+            self.paths.get(pane)
+        }
+    }
 }
 
 /// A problem listing a folder, shown as an error row in a pane
@@ -649,7 +662,7 @@ impl<'a> CanonicalListing<'a> {
         }
     }
 
-    fn get(&self) -> Vec<(Vec<String>, usize)> {
+    fn get(&self, track_missing: bool) -> Vec<(Vec<String>, usize, Vec<usize>)> {
         let mut out: Vec<_> = self
             .items
             .iter()
@@ -674,10 +687,18 @@ impl<'a> CanonicalListing<'a> {
                             .unwrap_or_else(|| fill.clone())
                     })
                     .collect();
-                (names, exclusion_name_index)
+                let missing = if track_missing {
+                    seq.iter()
+                        .enumerate()
+                        .filter_map(|(pane, name)| name.is_none().then_some(pane))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (names, exclusion_name_index, missing)
             })
             .collect();
-        out.sort_by(|(a, _), (b, _)| a.cmp(b));
+        out.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
         out
     }
 }
@@ -712,6 +733,21 @@ fn system_time(meta: &fs::Metadata) -> SystemTime {
         UNIX_EPOCH - std::time::Duration::from_secs(secs.unsigned_abs())
             + std::time::Duration::from_nanos(nanos.into())
     }
+}
+
+/// An alias can resolve to a distinct hard link with the same inode.
+fn has_unexcluded_hard_link(
+    listed: &HashMap<String, u64>,
+    name: &str,
+    meta: &fs::Metadata,
+) -> bool {
+    if meta.is_dir() || meta.nlink() < 2 {
+        return false;
+    }
+    let name = name.to_lowercase();
+    listed
+        .iter()
+        .any(|(other, ino)| *ino == meta.ino() && other.to_lowercase().nfc().eq(name.nfc()))
 }
 
 /// A folder comparison: options, filters and a result cache
@@ -775,7 +811,7 @@ impl FolderComparison {
     }
 
     /// The top-level row for the compared folders
-    pub fn root_row(&self, roots: &[PathBuf]) -> Row {
+    pub fn root_row(&self, roots: &[PathBuf], blocked_panes: Vec<usize>) -> Row {
         let names = roots
             .iter()
             .map(|r| {
@@ -786,20 +822,38 @@ impl FolderComparison {
                     .unwrap_or_else(|| canonical.to_string_lossy().into_owned())
             })
             .collect();
+        let status = self.row_status_with_blocked_panes(roots, &blocked_panes);
         Row {
             names,
             exclusion_name_index: 0,
             paths: roots.to_vec(),
+            blocked_panes,
             is_dir: true,
-            status: self.row_status(roots),
+            status,
         }
     }
 
     /// Compute a row's state from the files on disk
     pub fn row_status(&self, files: &[PathBuf]) -> RowStatus {
-        let stats: Vec<Option<fs::Metadata>> = files.iter().map(|f| fs::metadata(f).ok()).collect();
-        let lstats: Vec<Option<fs::Metadata>> =
-            files.iter().map(|f| fs::symlink_metadata(f).ok()).collect();
+        self.row_status_with_blocked_panes(files, &[])
+    }
+
+    pub fn row_status_with_blocked_panes(
+        &self,
+        files: &[PathBuf],
+        blocked_panes: &[usize],
+    ) -> RowStatus {
+        let paths = files
+            .iter()
+            .enumerate()
+            .map(|(pane, path)| (!blocked_panes.contains(&pane)).then_some(path));
+        let stats: Vec<_> = paths
+            .clone()
+            .map(|path| path.and_then(|path| fs::metadata(path).ok()))
+            .collect();
+        let lstats: Vec<_> = paths
+            .map(|path| path.and_then(|path| fs::symlink_metadata(path).ok()))
+            .collect();
 
         let (all_same, all_present_same) = if stats.iter().all(Option::is_some) {
             let result = self.compare(files);
@@ -875,8 +929,13 @@ impl FolderComparison {
     /// Returns whether the row should be listed: its states match the
     /// status filters, or it is a folder in every pane where it exists
     /// (such folders are pruned later if they end up empty).
-    fn passes_status_filters(&self, files: &[PathBuf]) -> bool {
-        let present: Vec<&PathBuf> = files.iter().filter(|f| f.exists()).collect();
+    fn passes_status_filters(&self, files: &[PathBuf], blocked_panes: &[usize]) -> bool {
+        let allowed = |pane| !blocked_panes.contains(&pane);
+        let present: Vec<&PathBuf> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(pane, path)| (allowed(pane) && path.exists()).then_some(path))
+            .collect();
         let states: &[State] = if present.len() == files.len() {
             match self.compare(files) {
                 FileComparison::Same | FileComparison::DodgySame => &[State::Normal],
@@ -895,12 +954,14 @@ impl FolderComparison {
         } else {
             &[State::New]
         };
-        let checked: Vec<&PathBuf> = if present.len() > 1 && present.len() < files.len() {
-            present
+        let all_folders = if present.len() > 1 && present.len() < files.len() {
+            present.iter().all(|path| path.is_dir())
         } else {
-            files.iter().collect()
+            files
+                .iter()
+                .enumerate()
+                .all(|(pane, path)| allowed(pane) && path.is_dir())
         };
-        let all_folders = checked.iter().all(|f| f.is_dir());
         let filters = self.options.status_filters;
         states.iter().any(|s| filters.shows(*s)) || all_folders
     }
@@ -927,7 +988,7 @@ impl FolderComparison {
         symlinks: &mut SymlinkTracker,
         cancel: Option<&AtomicBool>,
     ) -> Option<DirScan> {
-        self.scan_level(roots, symlinks, cancel, &[])
+        self.scan_level(roots, symlinks, cancel, &[], &[])
     }
 
     fn scan_level(
@@ -936,9 +997,20 @@ impl FolderComparison {
         symlinks: &mut SymlinkTracker,
         cancel: Option<&AtomicBool>,
         key: &[String],
+        blocked_panes: &[usize],
     ) -> Option<DirScan> {
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let n = roots.len();
+        let depth = key.len();
+        let excluded_here: Vec<_> = self
+            .options
+            .excluded
+            .iter()
+            .filter(|excluded| excluded.len() == depth + 1 && excluded.starts_with(key))
+            .map(|excluded| excluded[depth].as_str())
+            .collect();
+        let mut disk_names = (!excluded_here.is_empty()).then(|| vec![HashMap::new(); n]);
+        let mut excluded_entries = vec![HashSet::new(); n];
         let mut errors = Vec::new();
         let mut invalid_filenames = Vec::new();
         let mut differences = false;
@@ -946,7 +1018,7 @@ impl FolderComparison {
         let mut files = CanonicalListing::new(n, &self.options);
 
         for (pane, root) in roots.iter().enumerate() {
-            if !root.is_dir() {
+            if blocked_panes.contains(&pane) || !root.is_dir() {
                 continue;
             }
             let entries = match fs::read_dir(root) {
@@ -975,7 +1047,20 @@ impl FolderComparison {
                     });
                     continue;
                 };
-                if self.is_filtered_name(name) {
+                let filtered = self.is_filtered_name(name);
+                if let Some(disk_names) = &mut disk_names {
+                    let exact = excluded_here.contains(&name);
+                    if exact
+                        && let Ok(meta) = fs::symlink_metadata(root.join(name))
+                        && (filtered || (meta.is_symlink() && self.options.ignore_symlinks))
+                    {
+                        // Filters can omit the exact entry before it reaches its group.
+                        excluded_entries[pane].insert((meta.dev(), meta.ino()));
+                    } else {
+                        disk_names[pane].insert(name.to_owned(), entry.ino());
+                    }
+                }
+                if filtered {
                     continue;
                 }
                 let path = root.join(name);
@@ -1046,38 +1131,67 @@ impl FolderComparison {
         let join = |names: &[String]| -> Vec<PathBuf> {
             roots.iter().zip(names).map(|(r, n)| r.join(n)).collect()
         };
-        let depth = key.len();
-        let excluded_here: Vec<_> = self
-            .options
-            .excluded
-            .iter()
-            .filter(|excluded| excluded.len() == depth + 1 && excluded.starts_with(key))
-            .map(|excluded| &excluded[depth])
-            .collect();
-        let mut children = Vec::new();
-        for ((names, exclusion_name_index), is_dir) in dirs
-            .get()
+        let track_missing = disk_names.is_some();
+        let mut rows: Vec<_> = dirs
+            .get(track_missing)
             .into_iter()
             .map(|n| (n, true))
-            .chain(files.get().into_iter().map(|n| (n, false)))
-        {
+            .chain(files.get(track_missing).into_iter().map(|n| (n, false)))
+            .collect();
+        if let Some(disk_names) = &mut disk_names {
+            rows.retain(|((names, index, missing), _)| {
+                if cancelled() {
+                    return false;
+                }
+                // A directory group and a file group can share the same key.
+                if !excluded_here.contains(&names[*index].as_str()) {
+                    return true;
+                }
+                for (pane, name) in names.iter().enumerate() {
+                    if !missing.contains(&pane)
+                        && let Ok(meta) = fs::symlink_metadata(roots[pane].join(name))
+                    {
+                        excluded_entries[pane].insert((meta.dev(), meta.ino()));
+                        disk_names[pane].remove(name);
+                    }
+                }
+                false
+            });
+        }
+        if cancelled() {
+            return None;
+        }
+        let mut children = Vec::new();
+        for ((names, exclusion_name_index, missing), is_dir) in rows {
             if cancelled() {
                 return None;
             }
-            // A directory group and a file group can share the same key.
-            if excluded_here.contains(&&names[exclusion_name_index]) {
-                continue;
-            }
             let paths = join(&names);
-            if !self.passes_status_filters(&paths) {
+            let mut blocked = blocked_panes.to_vec();
+            if let Some(disk_names) = &disk_names {
+                for pane in missing {
+                    let name = &names[pane];
+                    let listed = &disk_names[pane];
+                    if !excluded_entries[pane].is_empty()
+                        && !listed.contains_key(name)
+                        && let Ok(meta) = fs::symlink_metadata(&paths[pane])
+                        && excluded_entries[pane].contains(&(meta.dev(), meta.ino()))
+                        && !has_unexcluded_hard_link(listed, name, &meta)
+                    {
+                        blocked.push(pane);
+                    }
+                }
+            }
+            if !self.passes_status_filters(&paths, &blocked) {
                 continue;
             }
-            let status = self.row_status(&paths);
+            let status = self.row_status_with_blocked_panes(&paths, &blocked);
             differences |= status.different;
             children.push(Row {
                 names,
                 exclusion_name_index,
                 paths,
+                blocked_panes: blocked,
                 is_dir,
                 status,
             });
@@ -1085,7 +1199,10 @@ impl FolderComparison {
 
         let outcome = if !children.is_empty() {
             ScanOutcome::Entries
-        } else if self.options.status_filters.normal || !roots.iter().all(|r| r.is_dir()) {
+        } else if self.options.status_filters.normal
+            || !blocked_panes.is_empty()
+            || !roots.iter().all(|r| r.is_dir())
+        {
             ScanOutcome::Empty
         } else if !errors.is_empty() {
             ScanOutcome::Entries
@@ -1112,7 +1229,7 @@ impl FolderComparison {
     pub fn walk(&self, roots: &[PathBuf]) -> Walk {
         Walk {
             comparison: self.clone(),
-            stack: vec![(Vec::new(), roots.to_vec(), Vec::new())],
+            stack: vec![(Vec::new(), roots.to_vec(), Vec::new(), Vec::new())],
             symlinks: SymlinkTracker::default(),
             cancel: None,
         }
@@ -1122,10 +1239,17 @@ impl FolderComparison {
     /// in the middle of a folder: the folder being scanned is dropped
     /// and the iterator ends. [`Walk::cancelled`] tells the two endings
     /// apart.
-    pub fn walk_cancellable(&self, roots: &[PathBuf], cancel: Arc<AtomicBool>) -> Walk {
+    pub fn walk_cancellable(
+        &self,
+        roots: &[PathBuf],
+        blocked_panes: Vec<usize>,
+        cancel: Arc<AtomicBool>,
+    ) -> Walk {
         Walk {
+            comparison: self.clone(),
+            stack: vec![(Vec::new(), roots.to_vec(), Vec::new(), blocked_panes)],
+            symlinks: SymlinkTracker::default(),
             cancel: Some(cancel),
-            ..self.walk(roots)
         }
     }
 }
@@ -1147,7 +1271,7 @@ pub struct WalkItem {
 #[derive(Debug)]
 pub struct Walk {
     comparison: FolderComparison,
-    stack: Vec<(Vec<usize>, Vec<PathBuf>, Vec<String>)>,
+    stack: Vec<(Vec<usize>, Vec<PathBuf>, Vec<String>, Vec<usize>)>,
     symlinks: SymlinkTracker,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -1169,9 +1293,13 @@ impl Iterator for Walk {
             if self.cancelled() {
                 return None;
             }
-            let (tree_path, roots, key) = self.stack.pop()?;
+            let (tree_path, roots, key, blocked_panes) = self.stack.pop()?;
             // Rows whose folders have vanished are skipped
-            if !roots.iter().any(|r| r.is_dir()) {
+            if !roots
+                .iter()
+                .enumerate()
+                .any(|(pane, root)| !blocked_panes.contains(&pane) && root.is_dir())
+            {
                 continue;
             }
             let scan = self.comparison.scan_level(
@@ -1179,6 +1307,7 @@ impl Iterator for Walk {
                 &mut self.symlinks,
                 self.cancel.as_deref(),
                 &key,
+                &blocked_panes,
             )?;
             for (i, child) in scan.children.iter().enumerate().rev() {
                 if child.is_dir {
@@ -1186,7 +1315,12 @@ impl Iterator for Walk {
                     path.push(i);
                     let mut child_key = key.clone();
                     child_key.push(child.names[child.exclusion_name_index].clone());
-                    self.stack.push((path, child.paths.clone(), child_key));
+                    self.stack.push((
+                        path,
+                        child.paths.clone(),
+                        child_key,
+                        child.blocked_panes.clone(),
+                    ));
                 }
             }
             return Some(WalkItem { tree_path, scan });
@@ -1582,8 +1716,11 @@ mod tests {
         let dir = create_sample_dir();
         let roots = vec![dir.path().join("a"), dir.path().join("b")];
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut walk =
-            comparison(StatusFilters::default()).walk_cancellable(&roots, cancel.clone());
+        let mut walk = comparison(StatusFilters::default()).walk_cancellable(
+            &roots,
+            Vec::new(),
+            cancel.clone(),
+        );
         assert_eq!(walk.next().map(|w| w.tree_path), Some(vec![]));
         assert!(!walk.cancelled());
         cancel.store(true, Ordering::Relaxed);
@@ -1809,6 +1946,104 @@ mod tests {
                 .all(|i| !i.scan.roots.iter().any(|r| r.ends_with("skip"))),
             "the excluded folder is never scanned"
         );
+    }
+
+    #[test]
+    fn excluded_directory_is_not_walked_through_a_case_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        let original = roots[0].join("Pack");
+        let visible = roots[1].join("pack");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&visible).unwrap();
+        fs::write(original.join("hidden.txt"), "excluded contents").unwrap();
+        fs::write(visible.join("keep.txt"), "visible contents").unwrap();
+
+        let comparison = excluded_comparison(&[&["Pack"]], StatusFilters::default());
+        let rows: Vec<_> = comparison
+            .walk(&roots)
+            .flat_map(|item| item.scan.children)
+            .map(|row| (row.names[1].clone(), row.status.panes[0].exists))
+            .collect();
+        assert_eq!(
+            rows,
+            [("pack".into(), false), ("keep.txt".into(), false)],
+            "walking the visible folder must not re-enter the excluded case alias"
+        );
+    }
+
+    #[test]
+    fn name_filter_does_not_restore_an_excluded_case_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        fs::create_dir_all(roots[0].join("Pack")).unwrap();
+        fs::create_dir_all(roots[1].join("pack")).unwrap();
+        fs::write(roots[0].join("Pack/hidden.txt"), "excluded").unwrap();
+        fs::write(roots[1].join("pack/keep.txt"), "visible").unwrap();
+        let aliases = roots[0].join("pack").is_dir();
+
+        let mut comparison = excluded_comparison(&[&["Pack"]], StatusFilters::default());
+        comparison.name_filters.push(FilterEntry::new(
+            "Hide Pack",
+            true,
+            "Pack",
+            FilterKind::Shell,
+        ));
+        assert!(comparison.is_filtered_name("Pack"));
+        assert!(!comparison.is_filtered_name("pack"));
+        let rows: Vec<_> = comparison
+            .walk(&roots)
+            .flat_map(|item| item.scan.children)
+            .map(|row| {
+                (
+                    row.names[1].clone(),
+                    row.status.panes[0].exists,
+                    row.path(0).is_none(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("pack".into(), false, aliases),
+                ("keep.txt".into(), false, aliases)
+            ],
+            "a name filter must not restore an excluded alias"
+        );
+    }
+
+    #[test]
+    fn case_alias_of_unexcluded_hard_link_keeps_its_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        for root in &roots {
+            fs::create_dir(root).unwrap();
+        }
+        fs::write(roots[0].join("Pack"), "left").unwrap();
+        fs::hard_link(roots[0].join("Pack"), roots[0].join("Link")).unwrap();
+        fs::write(roots[1].join("link"), "right").unwrap();
+
+        let comparison = excluded_comparison(&[&["Pack"]], StatusFilters::default());
+        let scan = comparison.walk(&roots).next().unwrap().scan;
+        let listed = scan
+            .children
+            .iter()
+            .find(|row| row.names[0] == "Link")
+            .unwrap();
+        assert!(listed.status.panes[0].exists);
+        assert!(listed.path(0).is_some());
+        let peer = scan
+            .children
+            .iter()
+            .find(|row| row.names[1] == "link")
+            .unwrap();
+        let alias = roots[0].join("link");
+        assert_eq!(
+            peer.path(0),
+            Some(&alias),
+            "a distinct hard link must remain available"
+        );
+        assert_eq!(peer.status.panes[0].exists, alias.exists());
     }
 
     #[test]

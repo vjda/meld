@@ -370,6 +370,7 @@ fn provisional_row(roots: &[PathBuf]) -> Row {
         names,
         exclusion_name_index: 0,
         paths: roots.to_vec(),
+        blocked_panes: Vec::new(),
         is_dir: true,
         status: RowStatus {
             state: State::Normal,
@@ -749,7 +750,13 @@ impl DirDiff {
                 true
             });
         }
-        scan::start(comparison, roots, cancel).map(move |event| Message::Scan(id, event))
+        let blocked_panes = self
+            .tree
+            .row(base)
+            .map(|row| row.blocked_panes.clone())
+            .unwrap_or_default();
+        scan::start(comparison, roots, blocked_panes, cancel)
+            .map(move |event| Message::Scan(id, event))
     }
 
     /// Rescans one folder row (`recursively_update()`).
@@ -977,9 +984,12 @@ impl DirDiff {
 
     /// Re-reads the state of rows (`_update_item_state()`).
     fn refresh_rows(&self, ids: Vec<NodeId>) -> Task<Message> {
-        let rows: Vec<(NodeId, Vec<PathBuf>)> = ids
+        let rows: Vec<_> = ids
             .into_iter()
-            .filter_map(|id| Some((id, self.tree.row(id)?.paths.clone())))
+            .filter_map(|id| {
+                let row = self.tree.row(id)?;
+                Some((id, row.paths.clone(), row.blocked_panes.clone()))
+            })
             .collect();
         if rows.is_empty() {
             return Task::none();
@@ -989,7 +999,12 @@ impl DirDiff {
         Task::perform(
             background(move || {
                 rows.into_iter()
-                    .map(|(id, paths)| (id, comparison.row_status(&paths)))
+                    .map(|(id, paths, blocked)| {
+                        (
+                            id,
+                            comparison.row_status_with_blocked_panes(&paths, &blocked),
+                        )
+                    })
                     .collect::<Vec<_>>()
             }),
             move |statuses| Message::StatusesUpdated(generation, statuses.unwrap_or_default()),
@@ -1210,8 +1225,8 @@ impl DirDiff {
             return None;
         }
         let selected = *self.selected().first()?;
-        let marked_path = self.tree.row(marked)?.paths.get(marked_pane)?.clone();
-        let selected_path = self.tree.row(selected)?.paths.get(pane)?.clone();
+        let marked_path = self.tree.row(marked)?.path(marked_pane)?.clone();
+        let selected_path = self.tree.row(selected)?.path(pane)?.clone();
         let ordered = if pane < marked_pane {
             [selected_path, marked_path]
         } else {
@@ -1227,13 +1242,22 @@ impl DirDiff {
 
     // --- File operations --------------------------------------------------
 
+    fn copy_destination(&self, direction: isize) -> Option<usize> {
+        let dst = self.sel.pane.checked_add_signed(direction)?;
+        (dst < self.panes()
+            && self.selection_valid()
+            && self
+                .selected()
+                .into_iter()
+                .all(|id| self.tree.row(id).is_some_and(|row| row.path(dst).is_some())))
+        .then_some(dst)
+    }
+
     fn queue_copy(&mut self, direction: isize) -> Task<Message> {
         let src = self.sel.pane;
-        let dst = src as isize + direction;
-        if !(0..self.panes() as isize).contains(&dst) || !self.selection_valid() {
+        let Some(dst) = self.copy_destination(direction) else {
             return Task::none();
-        }
-        let dst = dst as usize;
+        };
         for id in self.selected().into_iter().rev() {
             let Some(row) = self.tree.row(id) else {
                 continue;
@@ -1290,7 +1314,13 @@ impl DirDiff {
             Op::Delete { node, path, .. } => self
                 .tree
                 .row(*node)
-                .map(|r| r.paths.iter().filter(|p| *p != path).cloned().collect())
+                .map(|row| {
+                    (0..row.paths.len())
+                        .filter_map(|pane| row.path(pane))
+                        .filter(|other| *other != path)
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default(),
             Op::Copy { .. } => Vec::new(),
         };
@@ -1974,8 +2004,6 @@ impl DirDiff {
 
     pub fn toolbar<'a>(&'a self, shared: &'a Shared) -> Element<'a, Message> {
         let valid = self.selection_valid();
-        let pane = self.sel.pane;
-        let n = self.panes();
         let mut r = row![].spacing(2).align_y(iced::Center);
         r = r.push(ui::tool_button(
             "⇔",
@@ -1989,14 +2017,14 @@ impl DirDiff {
             shared
                 .shortcuts
                 .tip(tr!("Copy to left"), "folder-copy-left"),
-            (valid && pane > 0).then_some(Message::Copy(-1)),
+            self.copy_destination(-1).map(|_| Message::Copy(-1)),
         ));
         r = r.push(ui::tool_button(
             icon::RIGHT,
             shared
                 .shortcuts
                 .tip(tr!("Copy to right"), "folder-copy-right"),
-            (valid && pane + 1 < n).then_some(Message::Copy(1)),
+            self.copy_destination(1).map(|_| Message::Copy(1)),
         ));
         r = r.push(ui::tool_button(
             "✖",
@@ -2068,12 +2096,12 @@ impl DirDiff {
             item(
                 tr!("Copy to Left"),
                 Some("folder-copy-left"),
-                (valid && pane > 0).then_some(Message::Copy(-1)),
+                self.copy_destination(-1).map(|_| Message::Copy(-1)),
             ),
             item(
                 tr!("Copy to Right"),
                 Some("folder-copy-right"),
-                (valid && pane + 1 < n).then_some(Message::Copy(1)),
+                self.copy_destination(1).map(|_| Message::Copy(1)),
             ),
             item(
                 tr!("Delete Selected"),
@@ -4887,9 +4915,12 @@ mod tests {
         assert_eq!(&tab.search_names()[1..], ["keep.txt"]);
     }
 
-    fn mixed_kind_rows_fixture(dir: &Path) -> (DirDiff, Shared, PathBuf, PathBuf) {
+    fn mixed_kind_rows_fixture(
+        dir: &Path,
+        folder_name: &str,
+    ) -> (DirDiff, Shared, PathBuf, PathBuf) {
         let roots = vec![dir.join("left"), dir.join("right")];
-        let folder = roots[0].join("pack");
+        let folder = roots[0].join(folder_name);
         let file = roots[1].join("pack");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir(&roots[1]).unwrap();
@@ -4905,7 +4936,7 @@ mod tests {
     #[test]
     fn mixed_kind_rows_remain_separate_without_exclusions() {
         let dir = tempfile::tempdir().unwrap();
-        let (tab, _, folder, file) = mixed_kind_rows_fixture(dir.path());
+        let (tab, _, folder, file) = mixed_kind_rows_fixture(dir.path(), "pack");
         let rows: Vec<_> = tab
             .visible_ids
             .iter()
@@ -4919,7 +4950,7 @@ mod tests {
     #[test]
     fn mixed_kind_exclusion_cannot_queue_the_hidden_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut tab, mut shared, folder, file) = mixed_kind_rows_fixture(dir.path());
+        let (mut tab, mut shared, folder, file) = mixed_kind_rows_fixture(dir.path(), "pack");
         let folder_id = tab
             .visible_ids
             .iter()
@@ -4972,6 +5003,72 @@ mod tests {
             remaining.is_empty(),
             "all rows with the excluded key must be hidden"
         );
+    }
+
+    #[test]
+    fn mixed_kind_exclusion_blocks_operations_through_a_case_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, mut shared, folder, file) = mixed_kind_rows_fixture(dir.path(), "Pack");
+        let left = folder.parent().unwrap();
+        let alias = left.join("pack");
+        let aliases_directory = alias.is_dir();
+        let mut events = Vec::new();
+        tab.sel.set(row_of(&tab, &["Pack"]));
+        let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+        finish_scan(&mut tab);
+        assert_eq!(tab.exclusions, [exclusion_key(&["Pack"])]);
+        assert!(tab.search_names().contains(&"keep.txt".into()));
+
+        let surviving = row_of(&tab, &["pack"]);
+        let row = tab.tree.row(surviving).unwrap();
+        assert!(!row.is_dir);
+        assert_eq!(row.paths[1], file);
+        assert!(row.status.panes[1].exists);
+        let left_exists = row.status.panes[0].exists;
+        let left_state = row.status.panes[0].state;
+        assert!(tab.ops.is_empty());
+        // Observe queue admission only. Do not execute Copy or Delete.
+        tab.op_running = true;
+        tab.sel.set(surviving);
+        let blocked = [
+            (0, Message::Delete),
+            (0, Message::Copy(1)),
+            (1, Message::Copy(-1)),
+        ]
+        .map(|(pane, message)| {
+            tab.sel.pane = pane;
+            let task = tab.update(message, &mut shared, &mut events);
+            assert_eq!(task.units(), 0);
+            std::mem::take(&mut tab.ops).len()
+        });
+        assert_eq!(
+            (left_exists, left_state, blocked),
+            (
+                false,
+                State::NonExist,
+                [0, 0, usize::from(!aliases_directory)]
+            ),
+            "the surviving file must not admit operations through an excluded alias"
+        );
+        assert!(events.is_empty());
+
+        let task = tab.update(Message::Delete, &mut shared, &mut events);
+        assert_eq!(task.units(), 0);
+        assert!(
+            matches!(tab.ops.pop_front(), Some(Op::Delete { path, permanently: false, .. }) if path == file)
+        );
+        assert!(tab.ops.is_empty());
+        assert!(events.is_empty());
+
+        tab.sel.set(row_of(&tab, &["keep.txt"]));
+        let task = tab.update(Message::Copy(-1), &mut shared, &mut events);
+        assert_eq!(task.units(), 0);
+        assert!(
+            matches!(tab.ops.pop_front(), Some(Op::Copy { dst, replace: false, .. }) if dst == left.join("keep.txt"))
+        );
+        assert!(tab.ops.is_empty());
+        assert!(events.is_empty());
+        assert!(tab.op_running);
     }
 
     #[test]

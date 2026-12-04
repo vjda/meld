@@ -559,6 +559,7 @@ mod tests {
             paths: (0..states.len())
                 .map(|p| PathBuf::from(format!("/{p}/{name}")))
                 .collect(),
+            blocked_panes: Vec::new(),
             is_dir,
             status: status(states),
         }

@@ -191,6 +191,7 @@ mod tests {
             names: vec!["x".into(); states.len()],
             exclusion_name_index: 0,
             paths: vec![PathBuf::new(); states.len()],
+            blocked_panes: Vec::new(),
             is_dir: false,
             status: RowStatus {
                 state: states[0],
