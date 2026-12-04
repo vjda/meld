@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+ Copyright (C) 2026 Meld contributors
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 2 of the License, or (at
+ your option) any later version.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+ Palette adapted from https://github.com/cd3vane/jetbrains-orca
+ (MIT; see THIRD_PARTY_NOTICES).
+
+-->
+<style-scheme id="meld-jetbrains-islands-light" name="JetBrains Islands Light" version="1.0">
+  <author>Meld contributors</author>
+  <description>Light editor and diff colors inspired by JetBrains Islands</description>
+
+  <metadata>
+    <property name="variant">light</property>
+    <property name="dark-variant">meld-jetbrains-islands-dark</property>
+  </metadata>
+
+  <!-- Palette -->
+  <color name="background"         value="#ffffff"/>
+  <color name="foreground"         value="#080808"/>
+  <color name="gutter"             value="#f7f8fa"/>
+  <color name="gutter-fg"          value="#6c707e"/>
+  <color name="gutter-fg-current"  value="#080808"/>
+  <color name="current-line"       value="#f7f8fa"/>
+  <color name="selection"          value="#d4e2ff"/>
+  <color name="selection-blur"     value="#dfe1e5"/>
+  <color name="cursor"             value="#3574f0"/>
+  <color name="faint"              value="#c9ccd6"/>
+  <color name="comment"            value="#6c707e"/>
+  <color name="doc-comment"        value="#6c707e"/>
+  <color name="doc-tag"            value="#6c707e"/>
+  <color name="keyword"            value="#0033b3"/>
+  <color name="control"            value="#0033b3"/>
+  <color name="string"             value="#067d17"/>
+  <color name="number"             value="#1750eb"/>
+  <color name="type"               value="#080808"/>
+  <color name="function"           value="#00627a"/>
+  <color name="builtin"            value="#000080"/>
+  <color name="variable"           value="#080808"/>
+  <color name="constant"           value="#871094"/>
+  <color name="escape"             value="#0037a6"/>
+  <color name="tag"                value="#0033b3"/>
+  <color name="attribute"          value="#174ad4"/>
+  <color name="field"              value="#871094"/>
+  <color name="error"              value="#f50000"/>
+  <color name="warning"            value="#8c4f00"/>
+  <color name="note"               value="#006dcc"/>
+  <color name="added-bg"           value="#d7f0d7"/>
+  <color name="added-fg"           value="#067d17"/>
+  <color name="added-line"         value="#55a76a"/>
+  <color name="removed-bg"         value="#e4e4e4"/>
+  <color name="removed-fg"         value="#494b57"/>
+  <color name="removed-line"       value="#818594"/>
+  <color name="changed-bg"         value="#e8efff"/>
+  <color name="changed-fg"         value="#0033b3"/>
+  <color name="changed-line"       value="#3574f0"/>
+  <color name="changed-inline"     value="#d4e2ff"/>
+  <color name="conflict-bg"        value="#fae5d5"/>
+  <color name="conflict-fg"        value="#8c4f00"/>
+  <color name="conflict-line"      value="#e56d17"/>
+  <color name="error-bg"           value="#f6e6e9"/>
+  <color name="error-fg"           value="#b23247"/>
+  <color name="error-line"         value="#f50000"/>
+  <color name="link"               value="#006dcc"/>
+
+  <!-- Global settings -->
+  <style name="text"                  foreground="foreground" background="background"/>
+  <style name="selection"             background="selection"/>
+  <style name="selection-unfocused"   background="selection-blur"/>
+  <style name="cursor"                foreground="cursor"/>
+  <style name="secondary-cursor"      foreground="gutter-fg"/>
+  <style name="current-line"          background="current-line"/>
+  <style name="line-numbers"          foreground="gutter-fg" background="gutter"/>
+  <style name="current-line-number"   foreground="gutter-fg-current" background="current-line" bold="true"/>
+  <style name="bracket-match"         background="#deede2" bold="true"/>
+  <style name="bracket-mismatch"      foreground="#080808" background="error-bg"/>
+  <style name="right-margin"          foreground="faint" background="gutter"/>
+  <style name="draw-spaces"           foreground="faint"/>
+  <style name="background-pattern"    background="gutter"/>
+  <style name="search-match"          background="#f7e5c3"/>
+  <style name="snippet-focus"         background="selection"/>
+  <style name="map-overlay"           background="#rgba(108, 112, 126, 0.25)"/>
+
+  <!-- Comments and documentation -->
+  <style name="def:comment"               foreground="comment" italic="true"/>
+  <style name="def:shebang"               foreground="comment" bold="true"/>
+  <style name="def:doc-comment"           foreground="doc-comment" italic="true"/>
+  <style name="def:doc-comment-element"   foreground="doc-tag" italic="true"/>
+
+  <!-- Constants -->
+  <style name="def:constant"              foreground="constant" italic="true"/>
+  <style name="def:special-constant"      foreground="keyword"/>
+  <style name="def:boolean"               foreground="keyword"/>
+  <style name="def:string"                foreground="string"/>
+  <style name="def:character"             foreground="string"/>
+  <style name="def:special-char"          foreground="escape"/>
+  <style name="def:number"                foreground="number"/>
+  <style name="def:floating-point"        foreground="number"/>
+  <style name="def:decimal"               foreground="number"/>
+  <style name="def:base-n-integer"        foreground="number"/>
+
+  <!-- Identifiers, functions and types -->
+  <style name="def:identifier"            foreground="variable"/>
+  <style name="def:variable"              foreground="variable"/>
+  <style name="def:function"              foreground="function"/>
+  <style name="def:builtin"               foreground="builtin"/>
+  <style name="def:type"                  foreground="type"/>
+
+  <!-- Statements and keywords -->
+  <style name="def:statement"             foreground="control"/>
+  <style name="def:keyword"               foreground="keyword"/>
+  <style name="def:reserved"              foreground="keyword"/>
+  <style name="def:operator"              foreground="foreground"/>
+  <style name="def:preprocessor"          foreground="control"/>
+
+  <!-- Diagnostics -->
+  <style name="def:error"                 foreground="error" underline="error"/>
+  <style name="def:warning"               foreground="warning"/>
+  <style name="def:note"                  foreground="note" bold="true"/>
+  <style name="def:net-address"           foreground="constant" underline="single"/>
+  <style name="def:underlined"            underline="single"/>
+
+  <!-- Markup -->
+  <style name="def:emphasis"              italic="true"/>
+  <style name="def:strong-emphasis"       bold="true"/>
+  <style name="def:heading"               foreground="keyword" bold="true"/>
+  <style name="def:inline-code"           foreground="string"/>
+  <style name="def:preformatted-section"  foreground="string"/>
+  <style name="def:link-text"             foreground="link"/>
+  <style name="def:link-symbol"           foreground="gutter-fg"/>
+  <style name="def:link-destination"      foreground="link" underline="single"/>
+  <style name="def:list-marker"           foreground="keyword" bold="true"/>
+  <style name="def:blockquote-marker"     foreground="comment" italic="true"/>
+  <style name="def:thematic-break"        foreground="gutter-fg"/>
+  <style name="def:insertion"             foreground="added-fg"/>
+  <style name="def:deletion"              foreground="removed-fg" strikethrough="true"/>
+
+  <!-- Diff (patch files) -->
+  <style name="diff:added-line"           foreground="added-fg" background="added-bg"/>
+  <style name="diff:removed-line"         foreground="removed-fg" background="removed-bg"/>
+  <style name="diff:changed-line"         foreground="changed-fg" background="changed-bg"/>
+  <style name="diff:location"             foreground="control" bold="true"/>
+  <style name="diff:special-case"         foreground="constant"/>
+  <style name="diff:diff-file"            foreground="tag" bold="true"/>
+
+  <!-- Language-specific styles -->
+  <style name="json:keyname"             foreground="field"/>
+
+  <!-- XML and HTML -->
+  <style name="xml:element-name"          foreground="tag"/>
+  <style name="xml:attribute-name"        foreground="attribute"/>
+  <style name="xml:attribute-value"       foreground="string"/>
+  <style name="xml:namespace"             foreground="type"/>
+  <style name="xml:entity"                foreground="escape"/>
+  <style name="xml:processing-instruction" foreground="gutter-fg"/>
+  <style name="xml:doctype"               foreground="keyword"/>
+  <style name="xml:cdata-delim"           foreground="gutter-fg"/>
+
+  <!-- Meld -->
+  <style name="meld:insert" background="added-bg" foreground="added-fg" line-background="added-line"/>
+  <style name="meld:replace" background="changed-bg" foreground="changed-fg" line-background="changed-line"/>
+  <style name="meld:conflict" background="conflict-bg" foreground="conflict-fg" line-background="conflict-line"/>
+  <style name="meld:delete" background="removed-bg" foreground="removed-fg" line-background="removed-line"/>
+  <style name="meld:error" background="error-bg" foreground="error-fg" line-background="error-line"/>
+  <style name="meld:inline" background="changed-inline"/>
+  <style name="meld:current-line-highlight" foreground="foreground" background="#rgba(223, 147, 3, 0.12)"/>
+  <style name="meld:unknown-text" foreground="gutter-fg"/>
+  <style name="meld:syncpoint-outline" foreground="gutter-fg"/>
+  <style name="meld:current-chunk-highlight" background="#rgba(255, 255, 255, 0.45)"/>
+  <style name="meld:overscroll" background="#rgba(108, 112, 126, 0.1)"/>
+  <style name="meld:dimmed" foreground="gutter-fg"/>
+</style-scheme>

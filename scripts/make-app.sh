@@ -7,8 +7,8 @@
 #   --out       directory that will contain Meld_rs.app (default: target/release/bundle)
 #   --version   version override (default: derived from the workspace Cargo.toml)
 #
-# The bundle is self-contained: meld embeds its styles, icons and translations
-# at compile time, so only the binary, the dock icon and Info.plist are needed.
+# The bundle is self-contained. Meld embeds its styles, icons and translations.
+# The bundle also carries the notices for the bundled color schemes.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -86,6 +86,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/meld-rs"
 chmod +x "$APP/Contents/MacOS/meld-rs"
 cp "$ROOT/data/meld_rs.icns" "$APP/Contents/Resources/meld_rs.icns"
+cp "$ROOT/THIRD_PARTY_NOTICES" "$APP/Contents/Resources/THIRD_PARTY_NOTICES"
 
 cat >"$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

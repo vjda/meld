@@ -42,6 +42,42 @@ const BUNDLED: &[(&str, &str)] = &[
         "meld-monokai",
         include_str!("../../../data/styles/meld-monokai.style-scheme.xml.in"),
     ),
+    (
+        "meld-github-light",
+        include_str!("../../../data/styles/meld-github-light.style-scheme.xml.in"),
+    ),
+    (
+        "meld-github-dark",
+        include_str!("../../../data/styles/meld-github-dark.style-scheme.xml.in"),
+    ),
+    (
+        "meld-jetbrains-islands-light",
+        include_str!("../../../data/styles/meld-jetbrains-islands-light.style-scheme.xml.in"),
+    ),
+    (
+        "meld-jetbrains-islands-dark",
+        include_str!("../../../data/styles/meld-jetbrains-islands-dark.style-scheme.xml.in"),
+    ),
+    (
+        "meld-gruvbox-dark-medium",
+        include_str!("../../../data/styles/meld-gruvbox-dark-medium.style-scheme.xml.in"),
+    ),
+    (
+        "meld-catppuccin-mocha",
+        include_str!("../../../data/styles/meld-catppuccin-mocha.style-scheme.xml.in"),
+    ),
+    (
+        "meld-tokyo-night",
+        include_str!("../../../data/styles/meld-tokyo-night.style-scheme.xml.in"),
+    ),
+    (
+        "meld-dracula",
+        include_str!("../../../data/styles/meld-dracula.style-scheme.xml.in"),
+    ),
+    (
+        "meld-nord",
+        include_str!("../../../data/styles/meld-nord.style-scheme.xml.in"),
+    ),
 ];
 
 /// Stand-ins for GtkSourceView's built-in schemes, which GtkSourceView 5
