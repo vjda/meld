@@ -189,6 +189,7 @@ mod tests {
     fn entry(states: &[State]) -> Kind {
         Kind::Entry(Row {
             names: vec!["x".into(); states.len()],
+            exclusion_name_index: 0,
             paths: vec![PathBuf::new(); states.len()],
             is_dir: false,
             status: RowStatus {

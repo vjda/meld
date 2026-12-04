@@ -368,6 +368,7 @@ fn provisional_row(roots: &[PathBuf]) -> Row {
         .collect();
     Row {
         names,
+        exclusion_name_index: 0,
         paths: roots.to_vec(),
         is_dir: true,
         status: RowStatus {
@@ -627,6 +628,7 @@ impl DirDiff {
             },
             status_filters: StatusFilters::from_names(&settings.folder_status_filters),
             excluded: self.exclusions.clone(),
+            exclusion_panes_reversed: self.comparison.options.exclusion_panes_reversed,
         }
     }
 
@@ -666,12 +668,13 @@ impl DirDiff {
     /// Drops the tab's exclusions: the folders it compared changed (S10).
     fn clear_exclusions(&mut self) {
         self.exclusions.clear();
+        self.comparison.options.exclusion_panes_reversed = false;
     }
 
     fn selected_keys(&self) -> Vec<Vec<String>> {
         self.selected()
             .into_iter()
-            .map(|id| self.tree.key(id))
+            .map(|id| self.tree.exclusion_key(id))
             .collect()
     }
 
@@ -735,7 +738,7 @@ impl DirDiff {
         let mut comparison = self.comparison.clone();
         if !root && !comparison.options.excluded.is_empty() {
             // A nested walk starts at this folder, not the comparison root.
-            let prefix = self.tree.key(base);
+            let prefix = self.tree.exclusion_key(base);
             comparison.options.excluded.retain_mut(|key| {
                 if key.len() <= prefix.len() || !key.starts_with(&prefix) {
                     return false;
@@ -1650,6 +1653,7 @@ impl DirDiff {
                     self.roots.reverse();
                     self.labels.reverse();
                     self.archives.reverse();
+                    self.comparison.options.exclusion_panes_reversed ^= true;
                     return self.start_scan(true);
                 }
             }
@@ -4747,20 +4751,65 @@ mod tests {
     #[test]
     fn refresh_swap_and_filter_changes_keep_the_tab_exclusions() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut tab, _) = two_folder_fixture(dir.path());
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        let names = ["MiXeD.txt", "mixed.txt"];
+        let paths = [roots[0].join(names[0]), roots[1].join(names[1])];
+        for (root, path) in roots.iter().zip(&paths) {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(path, "excluded").unwrap();
+            std::fs::write(root.join("keep.txt"), "visible").unwrap();
+        }
         let mut shared = Shared::for_test();
-        let keys = vec![exclusion_key(&["skip"]), exclusion_key(&["noise.log"])];
+        let (mut tab, _) = DirDiff::new(roots.clone(), Vec::new(), false, &mut shared);
+        finish_scan(&mut tab);
+        let mut update = |tab: &mut DirDiff, message| {
+            let _ = tab.update(message, &mut shared, &mut Vec::new());
+            finish_scan(tab);
+        };
+        if !tab.ignore_case {
+            update(&mut tab, Message::ToggleIgnoreCase);
+        }
+        let row = row_of(&tab, &[names[0]]);
+        assert_eq!(tab.tree.row(row).unwrap().paths, paths);
+        tab.sel.set(row);
+        update(&mut tab, Message::Exclude);
+
+        let key = exclusion_key(&[names[0]]);
         for message in [
             Message::Refresh,
             Message::Swap,
-            Message::ToggleIgnoreCase,
             Message::ToggleTextFilters,
+            Message::ToggleIgnoreCase,
+            Message::ToggleIgnoreCase,
         ] {
-            tab.exclusions = keys.clone();
-            let mut events = Vec::new();
-            let _ = tab.update(message.clone(), &mut shared, &mut events);
-            assert_eq!(tab.exclusions, keys, "{message:?} keeps the exclusions");
+            let context = format!("{message:?}");
+            update(&mut tab, message);
+            assert_eq!(tab.exclusions, [key.clone()], "{context} keeps the key");
+            let expected = if tab.ignore_case {
+                vec!["keep.txt"]
+            } else {
+                vec!["keep.txt", names[1]]
+            };
+            assert_eq!(
+                &tab.search_names()[1..],
+                expected,
+                "{context} keeps the row hidden"
+            );
         }
+        assert_eq!(tab.roots, [roots[1].clone(), roots[0].clone()]);
+
+        update(&mut tab, Message::RestoreExclusion(key.clone()));
+        let row = row_of(&tab, &[names[1]]);
+        assert_eq!(
+            tab.tree.row(row).unwrap().paths,
+            [paths[1].clone(), paths[0].clone()]
+        );
+        tab.sel.set(row);
+        update(&mut tab, Message::Exclude);
+        assert_eq!(tab.exclusions, [key]);
+        update(&mut tab, Message::Swap);
+        assert_eq!(tab.roots, roots);
+        assert_eq!(&tab.search_names()[1..], ["keep.txt"]);
     }
 
     fn mixed_kind_rows_fixture(dir: &Path) -> (DirDiff, Shared, PathBuf, PathBuf) {

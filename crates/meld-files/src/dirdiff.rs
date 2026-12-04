@@ -463,9 +463,11 @@ pub struct FolderOptions {
     pub compare: CompareArgs,
     /// Which states are shown
     pub status_filters: StatusFilters,
-    /// Row keys hidden in every pane: names from the compared roots
-    /// down, matched exactly against the first pane's spelling
+    /// Row keys hidden in every pane, matched exactly from the roots down.
     pub excluded: Vec<Vec<String>>,
+    /// Choose exclusion spellings in reverse pane order after a pane swap.
+    /// This does not change how rows are matched or displayed.
+    pub exclusion_panes_reversed: bool,
 }
 
 /// One pane's details for a row
@@ -505,6 +507,8 @@ pub struct Row {
     /// The entry's name in each pane; panes without the entry use the
     /// name from another pane
     pub names: Vec<String>,
+    /// Index into `names` for this row's exact exclusion key component.
+    pub exclusion_name_index: usize,
     /// The entry's path in each pane
     pub paths: Vec<PathBuf>,
     /// Whether this is a folder row (listed as a folder in some pane)
@@ -645,8 +649,8 @@ impl<'a> CanonicalListing<'a> {
         }
     }
 
-    fn get(&self) -> Vec<Vec<String>> {
-        let mut out: Vec<Vec<String>> = self
+    fn get(&self) -> Vec<(Vec<String>, usize)> {
+        let mut out: Vec<_> = self
             .items
             .iter()
             .map(|seq| {
@@ -656,16 +660,24 @@ impl<'a> CanonicalListing<'a> {
                     .find(|s| !s.is_empty())
                     .cloned()
                     .unwrap_or_default();
-                seq.iter()
+                // Choose the spelling before filling missing panes.
+                let exclusion_name_index = if self.options.exclusion_panes_reversed {
+                    seq.iter().rposition(Option::is_some).unwrap_or(0)
+                } else {
+                    0
+                };
+                let names: Vec<_> = seq
+                    .iter()
                     .map(|s| {
                         s.clone()
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| fill.clone())
                     })
-                    .collect()
+                    .collect();
+                (names, exclusion_name_index)
             })
             .collect();
-        out.sort();
+        out.sort_by(|(a, _), (b, _)| a.cmp(b));
         out
     }
 }
@@ -776,6 +788,7 @@ impl FolderComparison {
             .collect();
         Row {
             names,
+            exclusion_name_index: 0,
             paths: roots.to_vec(),
             is_dir: true,
             status: self.row_status(roots),
@@ -1042,7 +1055,7 @@ impl FolderComparison {
             .map(|excluded| &excluded[depth])
             .collect();
         let mut children = Vec::new();
-        for (names, is_dir) in dirs
+        for ((names, exclusion_name_index), is_dir) in dirs
             .get()
             .into_iter()
             .map(|n| (n, true))
@@ -1052,7 +1065,7 @@ impl FolderComparison {
                 return None;
             }
             // A directory group and a file group can share the same key.
-            if excluded_here.contains(&&names[0]) {
+            if excluded_here.contains(&&names[exclusion_name_index]) {
                 continue;
             }
             let paths = join(&names);
@@ -1063,6 +1076,7 @@ impl FolderComparison {
             differences |= status.different;
             children.push(Row {
                 names,
+                exclusion_name_index,
                 paths,
                 is_dir,
                 status,
@@ -1171,7 +1185,7 @@ impl Iterator for Walk {
                     let mut path = tree_path.clone();
                     path.push(i);
                     let mut child_key = key.clone();
-                    child_key.push(child.names[0].clone());
+                    child_key.push(child.names[child.exclusion_name_index].clone());
                     self.stack.push((path, child.paths.clone(), child_key));
                 }
             }
