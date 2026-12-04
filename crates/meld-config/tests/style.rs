@@ -19,13 +19,40 @@ fn scheme_xml(id: &str) -> &'static str {
         }
         "meld-lens-dark" => include_str!("../../../data/styles/meld-lens-dark.style-scheme.xml.in"),
         "meld-monokai" => include_str!("../../../data/styles/meld-monokai.style-scheme.xml.in"),
+        "meld-github-light" => {
+            include_str!("../../../data/styles/meld-github-light.style-scheme.xml.in")
+        }
+        "meld-github-dark" => {
+            include_str!("../../../data/styles/meld-github-dark.style-scheme.xml.in")
+        }
+        "meld-jetbrains-islands-light" => {
+            include_str!("../../../data/styles/meld-jetbrains-islands-light.style-scheme.xml.in")
+        }
+        "meld-jetbrains-islands-dark" => {
+            include_str!("../../../data/styles/meld-jetbrains-islands-dark.style-scheme.xml.in")
+        }
+        "meld-gruvbox-dark-medium" => {
+            include_str!("../../../data/styles/meld-gruvbox-dark-medium.style-scheme.xml.in")
+        }
+        "meld-catppuccin-mocha" => {
+            include_str!("../../../data/styles/meld-catppuccin-mocha.style-scheme.xml.in")
+        }
+        "meld-tokyo-night" => {
+            include_str!("../../../data/styles/meld-tokyo-night.style-scheme.xml.in")
+        }
+        "meld-dracula" => {
+            include_str!("../../../data/styles/meld-dracula.style-scheme.xml.in")
+        }
+        "meld-nord" => {
+            include_str!("../../../data/styles/meld-nord.style-scheme.xml.in")
+        }
         _ => unreachable!(),
     }
 }
 
 /// Bundled schemes, with their name, variant and the metadata key and
 /// scheme ID of their other variant.
-const BUNDLED_SCHEMES: [(&str, &str, &str, &str, &str); 3] = [
+const BUNDLED_SCHEMES: [(&str, &str, &str, &str, &str); 7] = [
     (
         "meld-lens-light",
         "Meld Lens Light",
@@ -47,8 +74,43 @@ const BUNDLED_SCHEMES: [(&str, &str, &str, &str, &str); 3] = [
         "light-variant",
         "meld-lens-light",
     ),
+    (
+        "meld-github-light",
+        "GitHub Light Default",
+        "light",
+        "dark-variant",
+        "meld-github-dark",
+    ),
+    (
+        "meld-github-dark",
+        "GitHub Dark Default",
+        "dark",
+        "light-variant",
+        "meld-github-light",
+    ),
+    (
+        "meld-jetbrains-islands-light",
+        "JetBrains Islands Light",
+        "light",
+        "dark-variant",
+        "meld-jetbrains-islands-dark",
+    ),
+    (
+        "meld-jetbrains-islands-dark",
+        "JetBrains Islands Dark",
+        "dark",
+        "light-variant",
+        "meld-jetbrains-islands-light",
+    ),
 ];
-const PAIRED_SCHEMES: [&str; 2] = ["meld-lens-light", "meld-lens-dark"];
+const PAIRED_SCHEMES: [&str; 6] = [
+    "meld-lens-light",
+    "meld-lens-dark",
+    "meld-github-light",
+    "meld-github-dark",
+    "meld-jetbrains-islands-light",
+    "meld-jetbrains-islands-dark",
+];
 
 const SYNTAX_STYLES: [&str; 20] = [
     "text",
@@ -94,6 +156,115 @@ fn scheme(id: &str) -> StyleScheme {
 // test_style_schemes.py
 
 #[test]
+fn paired_schemes_follow_the_interface_variant() {
+    let manager = manager();
+    let mut settings = meld_config::Settings::default();
+    assert_eq!(settings.style_scheme, "meld-monokai");
+    let choices = manager.list();
+    for (light, dark) in [
+        (
+            ("meld-github-light", "GitHub Light Default"),
+            ("meld-github-dark", "GitHub Dark Default"),
+        ),
+        (
+            ("meld-jetbrains-islands-light", "JetBrains Islands Light"),
+            ("meld-jetbrains-islands-dark", "JetBrains Islands Dark"),
+        ),
+    ] {
+        for (id, name) in [light, dark] {
+            assert!(
+                choices
+                    .iter()
+                    .any(|choice| choice.id == id && choice.name == name),
+                "missing {name} in scheme list"
+            );
+            settings.style_scheme = id.into();
+            for (dark_ui, expected) in [(false, light.0), (true, dark.0)] {
+                assert_eq!(
+                    Theme::from_settings(&manager, &settings, dark_ui)
+                        .scheme()
+                        .id(),
+                    expected,
+                    "selected {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn jetbrains_islands_maps_the_orca_palette() {
+    use StyleAttr::{Background as Bg, Foreground as Fg};
+
+    let manager = manager();
+    for (variant, editor, keyword, insert, delete) in [
+        (
+            "light",
+            "#ffffff",
+            "#0033b3",
+            ("#d7f0d7", "#55a76a"),
+            ("#e4e4e4", "#818594"),
+        ),
+        (
+            "dark",
+            "#191a1c",
+            "#cf8e6d",
+            ("#294436", "#549159"),
+            ("#484a4a", "#868a91"),
+        ),
+    ] {
+        let id = format!("meld-jetbrains-islands-{variant}");
+        let theme = Theme::from_scheme(&manager, scheme(&id));
+        assert_eq!(theme.color("text", Bg).to_hex(), editor, "{id}");
+        assert_eq!(theme.color("def:keyword", Fg).to_hex(), keyword, "{id}");
+
+        let colors = theme.diff_colors(DiffColorMode::SchemeChanges, None);
+        for (actual, (fill, line)) in [(colors.insert, insert), (colors.delete, delete)] {
+            assert_eq!(actual.fill.to_hex(), fill, "{id}");
+            assert_eq!(actual.line.to_hex(), line, "{id}");
+        }
+    }
+}
+
+const STANDALONE_DARK_SCHEMES: [(&str, &str, &str); 5] = [
+    ("meld-gruvbox-dark-medium", "Gruvbox Dark Medium", "#282828"),
+    ("meld-catppuccin-mocha", "Catppuccin Mocha", "#1e1e2e"),
+    ("meld-tokyo-night", "Tokyo Night", "#1a1b26"),
+    ("meld-dracula", "Dracula", "#282a36"),
+    ("meld-nord", "Nord", "#2e3440"),
+];
+
+fn bundled_scheme_ids() -> impl Iterator<Item = &'static str> {
+    BUNDLED_SCHEMES
+        .map(|(id, ..)| id)
+        .into_iter()
+        .chain(STANDALONE_DARK_SCHEMES.map(|(id, ..)| id))
+}
+
+#[test]
+fn standalone_dark_schemes_are_selectable_in_both_interface_modes() {
+    let manager = manager();
+    let choices = manager.list();
+    for (id, name, background) in STANDALONE_DARK_SCHEMES {
+        assert!(
+            choices
+                .iter()
+                .any(|choice| choice.id == id && choice.name == name),
+            "missing {name} in scheme list"
+        );
+        for dark_ui in [false, true] {
+            let theme = Theme::new(&manager, id, dark_ui);
+            assert_eq!(theme.scheme().id(), id);
+            assert_eq!(theme.scheme().variant(), Some(Variant::Dark));
+            assert_eq!(
+                theme.color("text", StyleAttr::Background).to_hex(),
+                background
+            );
+        }
+    }
+}
+
+#[test]
 fn scheme_loads() {
     let manager = manager();
     for (id, name, variant, other_key, other_id) in BUNDLED_SCHEMES {
@@ -121,7 +292,7 @@ fn scheme_defines_meld_styles() {
         .collect();
     assert!(!meld_styles.is_empty());
 
-    for (id, ..) in BUNDLED_SCHEMES {
+    for id in bundled_scheme_ids() {
         let scheme = scheme(id);
         let scheme_styles = style_names(scheme_xml(id));
         for name in &meld_styles {
@@ -151,11 +322,14 @@ fn scheme_defines_meld_styles() {
     }
 }
 
-/// The base schemes must resolve every colour attribute they write,
+/// Bundled schemes must resolve every colour attribute they write,
 /// including the "#rgba(…)" ones.
 #[test]
-fn base_schemes_resolve_all_their_colours() {
-    for id in ["meld-base", "meld-dark"] {
+fn bundled_schemes_resolve_all_their_colours() {
+    for id in ["meld-base", "meld-dark"]
+        .into_iter()
+        .chain(bundled_scheme_ids())
+    {
         let xml = scheme_xml(id);
         let scheme = scheme(id);
         for name in style_names(xml) {
@@ -185,7 +359,7 @@ fn base_schemes_resolve_all_their_colours() {
 
 #[test]
 fn scheme_defines_syntax_styles() {
-    for (id, ..) in BUNDLED_SCHEMES {
+    for id in bundled_scheme_ids() {
         let scheme = scheme(id);
         for name in SYNTAX_STYLES {
             assert!(scheme.style(name).is_some(), "{id} {name}");
@@ -194,10 +368,15 @@ fn scheme_defines_syntax_styles() {
 }
 
 #[test]
-fn scheme_diff_colours() {
-    for (id, ..) in BUNDLED_SCHEMES {
+fn red_green_scheme_diff_colours() {
+    for id in [
+        "meld-lens-light",
+        "meld-lens-dark",
+        "meld-monokai",
+        "meld-github-light",
+        "meld-github-dark",
+    ] {
         let scheme = scheme(id);
-        // GitHub-like: inserts are green and deletes are red
         let insert = scheme
             .style("meld:insert")
             .unwrap()
@@ -406,19 +585,26 @@ fn chunk_views(theme: &Theme, mode: DiffColorMode) -> ChunkViews {
     }
 }
 
-const ALL_SCHEMES: [&str; 7] = [
+const ALL_SCHEMES: [&str; 11] = [
     "meld-base",
     "meld-dark",
     "meld-lens-light",
     "meld-lens-dark",
     "meld-monokai",
+    "meld-github-light",
+    "meld-github-dark",
+    "meld-jetbrains-islands-light",
+    "meld-jetbrains-islands-dark",
     "classic",
     "solarized-dark",
 ];
 
 #[test]
 fn chunks_match_across_panes() {
-    for id in ALL_SCHEMES {
+    for id in ALL_SCHEMES
+        .into_iter()
+        .chain(STANDALONE_DARK_SCHEMES.map(|(id, ..)| id))
+    {
         for dark in [false, true] {
             let theme = Theme::new(&manager(), id, dark);
             for mode in DiffColorMode::ALL {
@@ -493,7 +679,7 @@ fn link_map_swaps_when_left_pane_is_new() {
 fn scheme_changes_use_delete_colours() {
     use StyleAttr::{Background as Bg, Foreground as Fg, LineBackground as Line};
     // Schemes with their own meld:delete chunk colours
-    for id in ["meld-lens-light", "meld-lens-dark", "meld-monokai"] {
+    for id in bundled_scheme_ids() {
         let theme = Theme::from_scheme(&manager(), scheme(id));
         let old = theme.diff_colors(DiffColorMode::SchemeChanges, Some(DiffSide::Old));
         let new = theme.diff_colors(DiffColorMode::SchemeChanges, Some(DiffSide::New));
