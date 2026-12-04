@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::futures::{Stream, StreamExt};
+#[cfg(test)]
+use iced::futures::{channel::oneshot, stream::BoxStream};
 use iced::keyboard::{Key, Modifiers, key::Named};
 use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, stack, text, tooltip,
@@ -340,6 +342,8 @@ pub struct DirDiff {
     /// Row keys hidden in every pane of this tab (S2, S4).
     exclusions: Vec<Vec<String>>,
     exclusion_panes_reversed: bool,
+    #[cfg(test)]
+    root_scan_capture: Option<oneshot::Sender<BoxStream<'static, Message>>>,
 }
 
 fn filters_from(settings: &[FilterSetting], kind: FilterKind) -> Vec<FilterEntry> {
@@ -450,6 +454,8 @@ impl DirDiff {
             next_archive: 1,
             exclusions: Vec::new(),
             exclusion_panes_reversed: false,
+            #[cfg(test)]
+            root_scan_capture: None,
         };
         tab.update_metrics(shared);
         tab.comparison = FolderComparison::new(
@@ -720,7 +726,13 @@ impl DirDiff {
         self.tree.node_mut(root).scanning = true;
         self.refresh_visible();
         let roots = self.roots.clone();
-        Task::stream(self.spawn_job(root, roots, true))
+        let worker = self.spawn_job(root, roots, true);
+        #[cfg(test)]
+        if let Some(capture) = self.root_scan_capture.take() {
+            assert!(capture.send(worker.boxed()).is_ok());
+            return Task::none();
+        }
+        Task::stream(worker)
     }
 
     /// Takes an owned exclusion snapshot for a full or partial scan.
@@ -3200,6 +3212,7 @@ mod tests {
             next_archive: 1,
             exclusions: Vec::new(),
             exclusion_panes_reversed: false,
+            root_scan_capture: None,
         };
         (tab, root, child)
     }
@@ -3667,8 +3680,8 @@ mod tests {
             .expect("the row is visible")
     }
 
-    /// Runs the tab's pending root scan to its end, as a real scan does
-    /// (S5 restores the mark when the root scan finishes).
+    /// Walks the live tab state synchronously and injects Items and Done.
+    /// Does not drain the launched worker or apply its Base event.
     fn finish_scan(tab: &mut DirDiff) {
         let items = tab.comparison_for_scan(None).walk(&tab.roots).collect();
         let job = tab
@@ -4928,6 +4941,77 @@ mod tests {
         update(&mut tab, Message::Swap);
         assert_eq!(tab.roots, roots);
         assert_eq!(&tab.search_names()[1..], ["keep.txt"]);
+    }
+
+    #[test]
+    fn root_worker_uses_exclusion_snapshot_after_swap_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("left"), dir.path().join("right")];
+        let names = [["MiXeD.txt", "mixed.txt"], ["ReStOrE.txt", "restore.txt"]];
+        for (pane, root) in roots.iter().enumerate() {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("keep.txt"), "visible").unwrap();
+            for names in names {
+                std::fs::write(root.join(names[pane]), "contents").unwrap();
+            }
+        }
+        let mut shared = Shared::for_test();
+        let (mut tab, _) = DirDiff::new(roots.to_vec(), Vec::new(), false, &mut shared);
+        let mut events = Vec::new();
+        let _ = tab.update(Message::ToggleIgnoreCase, &mut shared, &mut events);
+        finish_scan(&mut tab);
+        for [left, right] in names {
+            let id = row_of(&tab, &[left]);
+            assert_eq!(
+                tab.tree.row(id).unwrap().paths,
+                [roots[0].join(left), roots[1].join(right)]
+            );
+            tab.sel.set(id);
+            let _ = tab.update(Message::Exclude, &mut shared, &mut events);
+            finish_scan(&mut tab);
+        }
+
+        let mut run_root_worker = |tab: &mut DirDiff, message| {
+            let (capture, mut worker) = oneshot::channel();
+            tab.root_scan_capture = Some(capture);
+            let task = tab.update(message, &mut shared, &mut events);
+            assert_eq!(task.units(), 0);
+            let [job] = tab.jobs.as_slice() else {
+                panic!("expected one scan job")
+            };
+            assert!(job.root);
+            let worker = worker
+                .try_recv()
+                .unwrap()
+                .expect("root worker was not captured");
+            let messages = iced::futures::executor::block_on(worker.collect::<Vec<_>>());
+            assert!(
+                matches!(messages.last(), Some(Message::Scan(id, ScanEvent::Done { cancelled: false })) if *id == job.id)
+            );
+            for message in messages {
+                let _ = tab.update(message, &mut shared, &mut events);
+            }
+            assert!(tab.jobs.is_empty());
+            assert!(events.is_empty());
+        };
+
+        run_root_worker(&mut tab, Message::Swap);
+        assert_eq!(
+            &tab.search_names()[1..],
+            ["keep.txt"],
+            "the Swap worker must keep both rows excluded"
+        );
+        run_root_worker(
+            &mut tab,
+            Message::RestoreExclusion(exclusion_key(&[names[1][0]])),
+        );
+        assert_eq!(tab.exclusions, [exclusion_key(&[names[0][0]])]);
+        assert_eq!(&tab.search_names()[1..], ["keep.txt", names[1][1]]);
+        let restored = tab.tree.row(row_of(&tab, &[names[1][1]])).unwrap();
+        assert_eq!(
+            restored.paths,
+            [roots[1].join(names[1][1]), roots[0].join(names[1][0])]
+        );
     }
 
     fn mixed_kind_rows_fixture(
