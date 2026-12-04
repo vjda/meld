@@ -339,6 +339,7 @@ pub struct DirDiff {
     next_archive: u64,
     /// Row keys hidden in every pane of this tab (S2, S4).
     exclusions: Vec<Vec<String>>,
+    exclusion_panes_reversed: bool,
 }
 
 fn filters_from(settings: &[FilterSetting], kind: FilterKind) -> Vec<FilterEntry> {
@@ -448,6 +449,7 @@ impl DirDiff {
             archives: (0..n).map(|_| None).collect(),
             next_archive: 1,
             exclusions: Vec::new(),
+            exclusion_panes_reversed: false,
         };
         tab.update_metrics(shared);
         tab.comparison = FolderComparison::new(
@@ -628,8 +630,7 @@ impl DirDiff {
                 apply_text_filters: self.apply_text_filters,
             },
             status_filters: StatusFilters::from_names(&settings.folder_status_filters),
-            excluded: self.exclusions.clone(),
-            exclusion_panes_reversed: self.comparison.options.exclusion_panes_reversed,
+            ..FolderOptions::default()
         }
     }
 
@@ -669,7 +670,7 @@ impl DirDiff {
     /// Drops the tab's exclusions: the folders it compared changed (S10).
     fn clear_exclusions(&mut self) {
         self.exclusions.clear();
-        self.comparison.options.exclusion_panes_reversed = false;
+        self.exclusion_panes_reversed = false;
     }
 
     fn selected_keys(&self) -> Vec<Vec<String>> {
@@ -722,6 +723,26 @@ impl DirDiff {
         Task::stream(self.spawn_job(root, roots, true))
     }
 
+    /// Takes an owned exclusion snapshot for a full or partial scan.
+    fn comparison_for_scan(&self, subtree: Option<NodeId>) -> FolderComparison {
+        let mut comparison = self.comparison.clone();
+        comparison.options.exclusion_panes_reversed = self.exclusion_panes_reversed;
+        comparison.options.excluded = match subtree {
+            Some(base) if !self.exclusions.is_empty() => {
+                // A nested walk starts at this folder, not the comparison root.
+                let prefix = self.tree.exclusion_key(base);
+                self.exclusions
+                    .iter()
+                    .filter_map(|key| key.strip_prefix(prefix.as_slice()))
+                    .filter(|suffix| !suffix.is_empty())
+                    .map(<[_]>::to_vec)
+                    .collect()
+            }
+            _ => self.exclusions.clone(),
+        };
+        comparison
+    }
+
     fn spawn_job(
         &mut self,
         base: NodeId,
@@ -738,18 +759,7 @@ impl DirDiff {
             cancel: cancel.clone(),
             differences: false,
         });
-        let mut comparison = self.comparison.clone();
-        if !root && !comparison.options.excluded.is_empty() {
-            // A nested walk starts at this folder, not the comparison root.
-            let prefix = self.tree.exclusion_key(base);
-            comparison.options.excluded.retain_mut(|key| {
-                if key.len() <= prefix.len() || !key.starts_with(&prefix) {
-                    return false;
-                }
-                key.drain(..prefix.len());
-                true
-            });
-        }
+        let comparison = self.comparison_for_scan((!root).then_some(base));
         let blocked_panes = self
             .tree
             .row(base)
@@ -1540,9 +1550,7 @@ impl DirDiff {
                 self.labels[pane].clear();
                 // Unmounts or deletes a previously opened archive.
                 self.archives[pane] = None;
-                // Clear the scanner's exclusions as well as the tab state (S10).
                 self.clear_exclusions();
-                self.comparison.options.excluded.clear();
                 if self.ready() {
                     events.push(Event::Recent(Comparison::Folders {
                         paths: self.shown_paths(),
@@ -1685,7 +1693,7 @@ impl DirDiff {
                     self.roots.reverse();
                     self.labels.reverse();
                     self.archives.reverse();
-                    self.comparison.options.exclusion_panes_reversed ^= true;
+                    self.exclusion_panes_reversed ^= true;
                     return self.start_scan(true);
                 }
             }
@@ -3038,7 +3046,10 @@ fn execute(op: Op, other_paths: &[PathBuf]) -> OpResult {
 impl DirDiff {
     pub(crate) fn populated_for_scroll_test(roots: Vec<PathBuf>, shared: &mut Shared) -> Self {
         let (mut folder, _) = Self::new(roots, Vec::new(), false, shared);
-        let items = folder.comparison.walk(&folder.roots).collect();
+        let items = folder
+            .comparison_for_scan(None)
+            .walk(&folder.roots)
+            .collect();
         let job = folder.jobs[0].id;
         let mut events = Vec::new();
         let _ = folder.handle_scan(
@@ -3188,6 +3199,7 @@ mod tests {
             archives: vec![None, None],
             next_archive: 1,
             exclusions: Vec::new(),
+            exclusion_panes_reversed: false,
         };
         (tab, root, child)
     }
@@ -3658,7 +3670,7 @@ mod tests {
     /// Runs the tab's pending root scan to its end, as a real scan does
     /// (S5 restores the mark when the root scan finishes).
     fn finish_scan(tab: &mut DirDiff) {
-        let items = tab.comparison.walk(&tab.roots).collect();
+        let items = tab.comparison_for_scan(None).walk(&tab.roots).collect();
         let job = tab
             .jobs
             .iter()
@@ -3896,7 +3908,6 @@ mod tests {
             tab.exclusions,
             [exclusion_key(&["twin"]), exclusion_key(&["box", "gone"])]
         );
-        assert_eq!(tab.comparison.options.excluded, tab.exclusions);
         assert_eq!(
             children(&tab),
             (false, true, true),
@@ -4807,13 +4818,26 @@ mod tests {
         let mut shared = Shared::for_test();
         let (mut tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
         assert!(tab.exclusions.is_empty(), "a new tab starts empty (S10)");
-        assert!(tab.folder_options(&shared.settings).excluded.is_empty());
-        tab.exclusions = vec![exclusion_key(&["noise"]), exclusion_key(&["skip", "deep"])];
-        assert_eq!(
-            tab.folder_options(&shared.settings).excluded,
-            tab.exclusions,
-            "every rebuild scans with the tab's exclusions (S2)"
+        assert!(tab.comparison_for_scan(None).options.excluded.is_empty());
+        let keys = [exclusion_key(&["noise"]), exclusion_key(&["skip", "deep"])];
+        let _ = tab.exclude_rows(&keys, &shared.settings);
+        let snapshot = tab.comparison_for_scan(None);
+        assert_eq!(snapshot.options.excluded, keys);
+        assert!(!snapshot.options.exclusion_panes_reversed);
+        let mut events = Vec::new();
+        let _ = tab.update(Message::Swap, &mut shared, &mut events);
+        let _ = tab.update(
+            Message::RestoreExclusion(keys[0].clone()),
+            &mut shared,
+            &mut events,
         );
+        let current = tab.comparison_for_scan(None);
+        assert_eq!(current.options.excluded, [keys[1].clone()]);
+        assert!(current.options.exclusion_panes_reversed);
+        assert_eq!(snapshot.options.excluded, keys);
+        assert!(!snapshot.options.exclusion_panes_reversed);
+        assert!(tab.comparison.options.excluded.is_empty());
+        assert!(!tab.comparison.options.exclusion_panes_reversed);
     }
 
     #[test]
@@ -4828,7 +4852,6 @@ mod tests {
             &shared.settings,
         );
         assert_eq!(tab.exclusions, [exclusion_key(&["skip"])]);
-        assert_eq!(tab.comparison.options.excluded, tab.exclusions);
         assert_eq!(tab.jobs.len(), 1, "one exclusion batch rescans once (S5)");
         assert_eq!(tab.jobs[0].id, first);
 
@@ -4839,7 +4862,6 @@ mod tests {
             &mut events,
         );
         assert!(tab.exclusions.is_empty());
-        assert!(tab.comparison.options.excluded.is_empty());
         assert_eq!(tab.jobs.len(), 1, "one restore rescans once (S5)");
         assert_eq!(tab.jobs[0].id, first + 1);
     }
