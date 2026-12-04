@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirEntryExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -994,8 +994,8 @@ impl FolderComparison {
             .filter(|excluded| excluded.len() == depth + 1 && excluded.starts_with(key))
             .map(|excluded| excluded[depth].as_str())
             .collect();
-        let mut disk_names = (!excluded_here.is_empty()).then(|| vec![HashMap::new(); n]);
-        let mut excluded_entries = vec![HashSet::new(); n];
+        let mut disk_names = (!excluded_here.is_empty()).then(|| vec![HashSet::new(); n]);
+        let mut excluded_dirs = vec![HashSet::new(); n];
         let mut errors = Vec::new();
         let mut invalid_filenames = Vec::new();
         let mut differences = false;
@@ -1032,21 +1032,22 @@ impl FolderComparison {
                     });
                     continue;
                 };
-                let filtered = self.is_filtered_name(name);
-                if let Some(disk_names) = &mut disk_names {
-                    let exact = excluded_here.contains(&name);
-                    if exact
-                        && let Ok(meta) = fs::symlink_metadata(root.join(name))
-                        && (filtered || (meta.is_symlink() && self.options.ignore_symlinks))
-                    {
-                        // Filters can omit the exact entry before it reaches its group.
-                        excluded_entries[pane].insert((meta.dev(), meta.ino()));
-                    } else {
-                        disk_names[pane].insert(name.to_owned(), entry.ino());
+                if self.is_filtered_name(name) {
+                    if let Some(disk_names) = &mut disk_names {
+                        if excluded_here.contains(&name)
+                            && let Ok(meta) = fs::symlink_metadata(root.join(name))
+                            && meta.is_dir()
+                        {
+                            // An exact exclusion still covers a directory omitted by a filter.
+                            excluded_dirs[pane].insert((meta.dev(), meta.ino()));
+                        } else {
+                            disk_names[pane].insert(name.to_owned());
+                        }
                     }
-                }
-                if filtered {
                     continue;
+                }
+                if let Some(disk_names) = &mut disk_names {
+                    disk_names[pane].insert(name.to_owned());
                 }
                 let path = root.join(name);
                 let meta = match fs::symlink_metadata(&path) {
@@ -1124,7 +1125,7 @@ impl FolderComparison {
             .chain(files.get(track_missing).into_iter().map(|n| (n, false)))
             .collect();
         if let Some(disk_names) = &mut disk_names {
-            rows.retain(|((names, index, missing), _)| {
+            rows.retain(|((names, index, missing), is_dir)| {
                 if cancelled() {
                     return false;
                 }
@@ -1132,12 +1133,15 @@ impl FolderComparison {
                 if !excluded_here.contains(&names[*index].as_str()) {
                     return true;
                 }
-                for (pane, name) in names.iter().enumerate() {
-                    if !missing.contains(&pane)
-                        && let Ok(meta) = fs::symlink_metadata(roots[pane].join(name))
-                    {
-                        excluded_entries[pane].insert((meta.dev(), meta.ino()));
-                        disk_names[pane].remove(name);
+                if *is_dir {
+                    for (pane, name) in names.iter().enumerate() {
+                        if !missing.contains(&pane)
+                            && let Ok(meta) = fs::symlink_metadata(roots[pane].join(name))
+                            && meta.is_dir()
+                        {
+                            excluded_dirs[pane].insert((meta.dev(), meta.ino()));
+                            disk_names[pane].remove(name);
+                        }
                     }
                 }
                 false
@@ -1146,13 +1150,6 @@ impl FolderComparison {
         if cancelled() {
             return None;
         }
-        // If a remaining directory entry shares the inode, metadata cannot
-        // identify which name the filesystem resolved. Keep that pane available.
-        let listed_inodes: Vec<HashSet<_>> = disk_names
-            .iter()
-            .flatten()
-            .map(|names| names.values().copied().collect())
-            .collect();
         let mut children = Vec::new();
         for ((names, exclusion_name_index, missing), is_dir) in rows {
             if cancelled() {
@@ -1164,11 +1161,11 @@ impl FolderComparison {
                 for pane in missing {
                     let name = &names[pane];
                     let listed = &disk_names[pane];
-                    if !excluded_entries[pane].is_empty()
-                        && !listed.contains_key(name)
+                    if !excluded_dirs[pane].is_empty()
+                        && !listed.contains(name)
                         && let Ok(meta) = fs::symlink_metadata(&paths[pane])
-                        && excluded_entries[pane].contains(&(meta.dev(), meta.ino()))
-                        && !listed_inodes[pane].contains(&meta.ino())
+                        && meta.is_dir()
+                        && excluded_dirs[pane].contains(&(meta.dev(), meta.ino()))
                     {
                         blocked.push(pane);
                     }
@@ -2002,6 +1999,32 @@ mod tests {
             ],
             "a name filter must not restore an excluded alias"
         );
+    }
+
+    #[test]
+    fn excluded_file_does_not_block_a_synthesized_pane_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        for root in &roots {
+            fs::create_dir(root).unwrap();
+        }
+        fs::write(roots[0].join("Pack"), "left").unwrap();
+        fs::write(roots[1].join("pack"), "right").unwrap();
+        let alias = roots[0].join("pack");
+        let alias_exists = alias.is_file();
+
+        let comparison = excluded_comparison(&[&["Pack"]], StatusFilters::default());
+        let children = comparison.walk(&roots).next().unwrap().scan.children;
+        assert_eq!(children.len(), 1);
+        let row = &children[0];
+        assert_eq!(row.names, ["pack", "pack"]);
+        assert!(row.status.panes[1].exists);
+        assert_eq!(
+            row.path(0),
+            Some(&alias),
+            "file aliases retain ordinary path availability"
+        );
+        assert_eq!(row.status.panes[0].exists, alias_exists);
     }
 
     #[test]
