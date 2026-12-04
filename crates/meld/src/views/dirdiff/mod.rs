@@ -672,8 +672,10 @@ impl DirDiff {
     }
 
     fn selected_keys(&self) -> Vec<Vec<String>> {
+        let root = self.tree.root();
         self.selected()
             .into_iter()
+            .filter(|&id| Some(id) != root && self.tree.row(id).is_some())
             .map(|id| self.tree.exclusion_key(id))
             .collect()
     }
@@ -3737,6 +3739,79 @@ mod tests {
             tr!("Exclude from this comparison ({count})", count = 0)
         );
         assert!(message.is_none(), "nothing selected disables the item (S3)");
+    }
+
+    #[test]
+    fn exclusion_menu_and_dispatch_ignore_synthetic_rows() {
+        use meld_files::dirdiff::{DirScan, ScanError, ScanOutcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = exclusion_tab(dir.path(), &["empty", "keep.txt"], None);
+        let mut shared = Shared::for_test();
+        let folder = row_of(&tab, &["empty"]);
+        tab.tree.apply_scan(
+            folder,
+            DirScan {
+                roots: Vec::new(),
+                children: Vec::new(),
+                errors: vec![ScanError {
+                    pane: 0,
+                    message: "Cannot read folder".into(),
+                }],
+                invalid_filenames: Vec::new(),
+                shadowed: Vec::new(),
+                whitespace: Vec::new(),
+                outcome: ScanOutcome::Empty,
+                differences: false,
+            },
+        );
+        tab.tree.set_expanded(folder, true);
+        tab.refresh_visible();
+        let visible = tab.visible_ids.clone();
+        let synthetic: Vec<_> = visible
+            .iter()
+            .copied()
+            .filter(|&id| matches!(tab.tree.node(id).kind, Kind::Empty | Kind::Error { .. }))
+            .collect();
+        assert_eq!(synthetic.len(), 2);
+
+        let mut events = Vec::new();
+        let first = tab.next_job;
+        let inactive: Vec<_> = synthetic
+            .iter()
+            .map(|&id| {
+                tab.sel.set(id);
+                let (label, message) = exclude_item(&tab);
+                (label, message.is_none())
+            })
+            .collect();
+        let disabled = tr!("Exclude from this comparison ({count})", count = 0);
+        assert_eq!(
+            inactive,
+            [(disabled.clone(), true), (disabled, true)],
+            "synthetic rows must not be offered as exclusions"
+        );
+        for id in synthetic {
+            tab.sel.set(id);
+            let task = tab.update(Message::Exclude, &mut shared, &mut events);
+            assert_eq!(task.units(), 0);
+            assert!(events.is_empty());
+            assert!(tab.exclusions.is_empty());
+            assert_eq!(tab.next_job, first);
+        }
+
+        let real = row_of(&tab, &["keep.txt"]);
+        let index = visible.iter().position(|&id| id == real).unwrap();
+        tab.sel.click(&visible, index, true, false);
+        let (label, message) = exclude_item(&tab);
+        assert_eq!(
+            label,
+            tr!("Exclude from this comparison ({count})", count = 1)
+        );
+        let _ = tab.update(message.unwrap(), &mut shared, &mut events);
+        assert_eq!(tab.exclusions, [exclusion_key(&["keep.txt"])]);
+        assert_eq!(tab.next_job, first + 1);
+        assert!(events.is_empty());
     }
 
     #[test]
