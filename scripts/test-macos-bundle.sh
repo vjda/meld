@@ -72,6 +72,8 @@ check "launcher is executable" test -x "$APP/Contents/MacOS/Meld_rs"
 check "real binary is executable" test -x "$APP/Contents/MacOS/meld-rs"
 check "icon resource present" test -f "$APP/Contents/Resources/meld_rs.icns"
 check "icon matches data/meld_rs.icns" cmp -s "$ICON" "$APP/Contents/Resources/meld_rs.icns"
+check "bundle includes the exact third-party notices" cmp -s \
+	"$ROOT/THIRD_PARTY_NOTICES" "$APP/Contents/Resources/THIRD_PARTY_NOTICES"
 check "Info.plist passes plutil -lint" plutil -lint "$PLIST"
 
 eq "CFBundleName is 'Meld RS'" "Meld RS" "$(plist_get :CFBundleName "$PLIST")"

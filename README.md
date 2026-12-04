@@ -99,6 +99,7 @@ launchd's minimal PATH. Terminal launches through `meld-rs` behave the same.
 
 `scripts/make-app.sh --binary target/release/meld` assembles the bundle
 without installing it; both scripts document their options with `--help`.
+The bundle includes the theme license notices in `Contents/Resources/THIRD_PARTY_NOTICES`.
 The bundle is unsigned and meant for local use: on other Macs Gatekeeper
 blocks it unless it is signed and notarized. `scripts/test-macos-bundle.sh`
 checks the packaging scripts in an isolated temp directory.
