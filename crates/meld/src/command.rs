@@ -310,6 +310,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn t17_exclude_is_not_an_editable_shortcut() {
+        assert!(
+            ACTIONS
+                .iter()
+                .all(|action| action.id != "exclude-from-comparison"),
+            "the context action must not appear in the shortcut registry"
+        );
+    }
+
+    #[test]
     fn mac_shortcut_regression_preserves_global_shortcuts_and_return() {
         let command = Modifiers::COMMAND;
         for (key, expected) in [

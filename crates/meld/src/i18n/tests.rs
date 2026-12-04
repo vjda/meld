@@ -378,6 +378,48 @@ fn python_messages_resolve() {
 }
 
 #[test]
+fn spanish_temporary_exclusions_render_approved_copy() {
+    let es = lang("es");
+    for (source, translated) in [
+        (
+            "Exclude from this comparison ({count})",
+            "Excluir de esta comparación ({count})",
+        ),
+        (
+            "{count} exclusions in this comparison",
+            "{count} exclusiones en esta comparación",
+        ),
+    ] {
+        for count in [1, 12] {
+            assert_eq!(
+                format(es.lookup("", source), &[], &[("count", &count)]),
+                translated.replace("{count}", &count.to_string()),
+                "Spanish rendering of {source:?} for count {count}"
+            );
+        }
+    }
+    for (source, translated) in [
+        ("Manage", "Gestionar"),
+        (
+            "Exclusions in this comparison",
+            "Exclusiones de esta comparación",
+        ),
+        ("Restore", "Restaurar"),
+        ("Restore all", "Restaurar todas"),
+        (
+            "No differences found among visible items",
+            "No se encontraron diferencias entre los elementos visibles",
+        ),
+    ] {
+        assert_eq!(
+            es.lookup("", source),
+            translated,
+            "Spanish rendering of {source:?}"
+        );
+    }
+}
+
+#[test]
 fn formats_placeholders() {
     assert_eq!(format("{} of {}", &[&1, &"two"], &[]), "1 of two");
     // Translations may reorder

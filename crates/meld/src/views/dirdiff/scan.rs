@@ -30,18 +30,19 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(80);
 pub fn start(
     comparison: FolderComparison,
     roots: Vec<PathBuf>,
+    blocked_panes: Vec<usize>,
     cancel: Arc<AtomicBool>,
 ) -> impl Stream<Item = ScanEvent> {
     let (tx, rx) = mpsc::unbounded();
     std::thread::spawn(move || {
-        let base = comparison.root_row(&roots);
+        let base = comparison.root_row(&roots, blocked_panes.clone());
         if tx.unbounded_send(ScanEvent::Base(Box::new(base))).is_err() {
             return;
         }
         let prefix = roots.first().cloned().unwrap_or_default();
         let mut batch = Vec::new();
         let mut last_sent = Instant::now();
-        let mut walk = comparison.walk_cancellable(&roots, cancel.clone());
+        let mut walk = comparison.walk_cancellable(&roots, blocked_panes, cancel.clone());
         for item in walk.by_ref() {
             batch.push(item);
             if last_sent.elapsed() >= BATCH_INTERVAL {
@@ -108,8 +109,15 @@ mod tests {
         std::fs::write(a.join("sub/f"), "1").unwrap();
         std::fs::write(b.join("sub/f"), "2").unwrap();
         let comparison = FolderComparison::new(FolderOptions::default(), Vec::new(), Vec::new());
-        let events: Vec<ScanEvent> =
-            block_on(start(comparison, vec![a, b], Arc::new(AtomicBool::new(false))).collect());
+        let events: Vec<ScanEvent> = block_on(
+            start(
+                comparison,
+                vec![a, b],
+                Vec::new(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .collect(),
+        );
         assert!(matches!(events.first(), Some(ScanEvent::Base(_))));
         assert!(matches!(
             events.last(),
@@ -133,6 +141,7 @@ mod tests {
             start(
                 comparison,
                 vec![dir.path().to_path_buf(), dir.path().to_path_buf()],
+                Vec::new(),
                 Arc::new(AtomicBool::new(true)),
             )
             .collect(),

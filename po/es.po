@@ -2669,6 +2669,36 @@ msgstr ""
 msgid "Clear"
 msgstr "Limpiar"
 
+#: crates/meld/src/views/dirdiff/mod.rs:2435
+#, rust-format
+msgid "Exclude from this comparison ({count})"
+msgstr "Excluir de esta comparación ({count})"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:13
+#, rust-format
+msgid "{count} exclusions in this comparison"
+msgstr "{count} exclusiones en esta comparación"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:24
+msgid "Manage"
+msgstr "Gestionar"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:68
+msgid "Restore"
+msgstr "Restaurar"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:77
+msgid "Exclusions in this comparison"
+msgstr "Exclusiones de esta comparación"
+
+#: crates/meld/src/views/dirdiff/exclusion_panel.rs:83
+msgid "Restore all"
+msgstr "Restaurar todas"
+
+#: crates/meld/src/views/dirdiff/mod.rs:2194
+msgid "No differences found among visible items"
+msgstr "No se encontraron diferencias entre los elementos visibles"
+
 #~ msgid "The GNOME Project"
 #~ msgstr "El proyecto GNOME"
 

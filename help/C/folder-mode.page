@@ -29,6 +29,11 @@ or delete files from either folder, or compare individual text files
 in more detail.
 </p>
 
+<p>
+Filters and exclusions only change what the comparison shows. Copying or
+deleting a folder also affects items hidden in the comparison.
+</p>
+
 
 
 <section id="folder-mode-overview">
@@ -59,6 +64,33 @@ folder in the comparison corresponds to a small section of these bars,
 though <app>Meld</app> doesn't show <em>Same</em> files so that it's
 easier to see any actually important differences. You can click anywhere
 on this bar to jump straight to that place in the comparison.
+</p>
+</section>
+
+
+
+<section id="folder-mode-temporary-exclusions">
+<title>Temporarily exclude files and folders</title>
+
+<p>
+Select the rows you want to hide. Right-click the selection and choose
+<gui>Exclude from this comparison</gui>. Meld hides the selected rows in
+every pane of this tab. Excluding a folder also hides its contents.
+</p>
+
+<p>
+To show excluded rows again, choose <gui>Manage</gui> on the exclusions
+bar. Choose <gui>Restore</gui> for one entry or <gui>Restore all</gui>
+for every entry.
+</p>
+
+<p>
+Exclusions do not change the files on disk or your filter preferences.
+They apply only to this tab. Refresh keeps them. Changing a folder or
+closing the tab discards them.
+While copy or delete work is pending in this tab, Meld disables
+<gui>Exclude from this comparison</gui>, <gui>Restore</gui>, and
+<gui>Restore all</gui>.
 </p>
 </section>
 

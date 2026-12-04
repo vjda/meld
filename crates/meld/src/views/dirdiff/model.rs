@@ -347,13 +347,22 @@ impl Tree {
 
     /// A row's identity across rescans: the names from the root down.
     pub fn key(&self, id: NodeId) -> Vec<String> {
+        self.key_with(id, |row| row.names.first())
+    }
+
+    /// The row's exact exclusion key, independent of the current pane order.
+    pub fn exclusion_key(&self, id: NodeId) -> Vec<String> {
+        self.key_with(id, |row| row.names.get(row.exclusion_name_index))
+    }
+
+    fn key_with(&self, id: NodeId, name: impl Fn(&Row) -> Option<&String>) -> Vec<String> {
         let mut key: Vec<String> = self
             .with_ancestors(id)
             .into_iter()
             .rev()
             .skip(1)
             .map(|n| match &self.nodes[n].kind {
-                Kind::Entry(row) => row.names.first().cloned().unwrap_or_default(),
+                Kind::Entry(row) => name(row).cloned().unwrap_or_default(),
                 Kind::Empty => String::new(),
                 Kind::Error { message, .. } => message.clone(),
             })
@@ -546,9 +555,11 @@ mod tests {
     fn row(name: &str, is_dir: bool, states: &[State]) -> Row {
         Row {
             names: vec![name.into(); states.len()],
+            exclusion_name_index: 0,
             paths: (0..states.len())
                 .map(|p| PathBuf::from(format!("/{p}/{name}")))
                 .collect(),
+            blocked_panes: Vec::new(),
             is_dir,
             status: status(states),
         }
