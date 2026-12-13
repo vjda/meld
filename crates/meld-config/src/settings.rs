@@ -512,17 +512,37 @@ impl Settings {
         } else {
             self.custom_font.clone()
         };
-        if font_string.trim().is_empty() {
+        let mut spec = if font_string.trim().is_empty() {
             FontSpec::parse(FontSpec::FALLBACK)
         } else {
             FontSpec::parse(&font_string)
+        };
+        // Keep the existing desktop font mapping. Only custom fonts use
+        // the finer weight choices.
+        if self.use_system_font {
+            spec.weight = match spec.weight {
+                FontWeight::Semibold | FontWeight::Bold => FontWeight::Bold,
+                _ => FontWeight::Regular,
+            };
         }
+        spec
     }
 
     /// Whether the dark variant should be used, following `style-variant`.
     pub fn prefer_dark(&self, system_prefers_dark: bool) -> bool {
         self.style_variant.is_dark(system_prefers_dark)
     }
+}
+
+/// Weights supported by custom editor fonts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum FontWeight {
+    Light,
+    #[default]
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
 }
 
 /// A font parsed from a Pango font description string such as
@@ -533,7 +553,7 @@ pub struct FontSpec {
     pub family: String,
     /// Size in points; descriptions without a size get 11pt.
     pub size_pt: f32,
-    pub bold: bool,
+    pub weight: FontWeight,
     pub italic: bool,
 }
 
@@ -551,7 +571,7 @@ impl FontSpec {
     pub fn parse(description: &str) -> FontSpec {
         let mut words: Vec<&str> = description.split_whitespace().collect();
         let mut size_pt = None;
-        let mut bold = false;
+        let mut weight = None;
         let mut italic = false;
 
         if let Some(last) = words.last() {
@@ -570,21 +590,28 @@ impl FontSpec {
             if word.ends_with(',') || words.len() == 1 {
                 break;
             }
-            match word.to_ascii_lowercase().as_str() {
-                "bold" | "semi-bold" | "semibold" | "demi-bold" | "demibold" | "ultra-bold"
-                | "ultrabold" | "extra-bold" | "extrabold" | "heavy" | "black" | "ultra-heavy"
-                | "ultraheavy" => bold = true,
-                "italic" | "oblique" => italic = true,
-                "normal" | "roman" | "regular" | "book" | "medium" | "light" | "thin"
-                | "ultra-light" | "ultralight" | "extra-light" | "extralight" | "semi-light"
-                | "semilight" | "demi-light" | "demilight" | "small-caps" | "condensed"
-                | "semi-condensed" | "semicondensed" | "expanded" | "semi-expanded"
-                | "semiexpanded" | "ultra-condensed" | "ultracondensed" | "extra-condensed"
-                | "extracondensed" | "extra-expanded" | "extraexpanded" | "ultra-expanded"
-                | "ultraexpanded" | "not-rotated" | "south" | "upside-down" | "north"
-                | "rotated-left" | "east" | "rotated-right" | "west" => {}
+            let option = match word.to_ascii_lowercase().as_str() {
+                "light" => Some(FontWeight::Light),
+                "medium" => Some(FontWeight::Medium),
+                "semi-bold" | "semibold" | "demi-bold" | "demibold" => Some(FontWeight::Semibold),
+                "bold" | "ultra-bold" | "ultrabold" | "extra-bold" | "extrabold" | "heavy"
+                | "black" | "ultra-heavy" | "ultraheavy" => Some(FontWeight::Bold),
+                "italic" | "oblique" => {
+                    italic = true;
+                    None
+                }
+                "normal" | "roman" | "regular" | "book" | "thin" | "ultra-light" | "ultralight"
+                | "extra-light" | "extralight" | "semi-light" | "semilight" | "demi-light"
+                | "demilight" | "small-caps" | "condensed" | "semi-condensed" | "semicondensed"
+                | "expanded" | "semi-expanded" | "semiexpanded" | "ultra-condensed"
+                | "ultracondensed" | "extra-condensed" | "extracondensed" | "extra-expanded"
+                | "extraexpanded" | "ultra-expanded" | "ultraexpanded" | "not-rotated"
+                | "south" | "upside-down" | "north" | "rotated-left" | "east" | "rotated-right"
+                | "west" => None,
                 _ => break,
-            }
+            };
+            // Legacy descriptions count as bold if any option says so.
+            weight = weight.max(option);
             words.pop();
         }
 
@@ -599,7 +626,7 @@ impl FontSpec {
         FontSpec {
             family,
             size_pt: size_pt.filter(|s| *s > 0.0).unwrap_or(Self::DEFAULT_SIZE),
-            bold,
+            weight: weight.unwrap_or_default(),
             italic,
         }
     }
@@ -607,14 +634,28 @@ impl FontSpec {
 
 impl std::fmt::Display for FontSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.family)?;
-        if self.bold {
-            write!(f, " Bold")?;
+        let family = self.family.split_whitespace().collect::<Vec<_>>().join(" ");
+        let family = if family.is_empty() {
+            "Monospace"
+        } else {
+            &family
+        };
+        let weight = match self.weight {
+            FontWeight::Light => " Light",
+            FontWeight::Regular => "",
+            FontWeight::Medium => " Medium",
+            FontWeight::Semibold => " Semi-Bold",
+            FontWeight::Bold => " Bold",
+        };
+        let style = if self.italic { " Italic" } else { "" };
+        let size = self.size_pt;
+        let plain = format!("{family}{weight}{style} {size}");
+        // A trailing comma keeps a style-like word in the family name.
+        if Self::parse(&plain).family == family {
+            f.write_str(&plain)
+        } else {
+            write!(f, "{family},{weight}{style} {size}")
         }
-        if self.italic {
-            write!(f, " Italic")?;
-        }
-        write!(f, " {}", self.size_pt)
     }
 }
 
@@ -894,16 +935,64 @@ mod tests {
     }
 
     #[test]
+    fn custom_font_weights_round_trip_through_settings() {
+        for (style, canonical) in [
+            (" Light", " Light"),
+            (" Regular", ""),
+            (" Medium", " Medium"),
+            (" Semibold", " Semi-Bold"),
+            (" Bold", " Bold"),
+        ] {
+            let description = format!("Fira Code{style} Italic 10.625");
+            let settings = Settings::from_toml_str(&format!(
+                "use-system-font = false\ncustom-font = '{description}'"
+            ))
+            .unwrap();
+            let saved = settings.to_toml_string().unwrap();
+            let reloaded = Settings::from_toml_str(&saved).unwrap();
+            assert_eq!(reloaded.custom_font, description);
+            let font = reloaded.font(Some("Ignored 20"));
+            assert_eq!(font.family, "Fira Code");
+            assert_eq!(font.size_pt, 10.625);
+            assert!(font.italic);
+            assert_eq!(
+                font.to_string(),
+                format!("Fira Code{canonical} Italic 10.625")
+            );
+            assert_eq!(FontSpec::parse(&font.to_string()), font);
+        }
+    }
+
+    #[test]
+    fn demi_bold_aliases_select_semibold_only_for_custom_fonts() {
+        for alias in ["Demi-Bold", "DemiBold"] {
+            let description = format!("DejaVu Sans Mono {alias} Italic 10.5");
+            let settings = Settings {
+                use_system_font: false,
+                custom_font: description.clone(),
+                ..Settings::default()
+            };
+            let font = settings.font(None);
+            assert_eq!(font.weight, FontWeight::Semibold);
+            assert_eq!(font.to_string(), "DejaVu Sans Mono Semi-Bold Italic 10.5");
+            if !cfg!(windows) {
+                let system = Settings::default().font(Some(&description));
+                assert_eq!(system.weight, FontWeight::Bold);
+            }
+        }
+    }
+
+    #[test]
     fn font_parsing() {
         let f = FontSpec::parse("Monospace 11");
         assert_eq!(
-            (f.family.as_str(), f.size_pt, f.bold, f.italic),
-            ("Monospace", 11.0, false, false)
+            (f.family.as_str(), f.size_pt, f.weight, f.italic),
+            ("Monospace", 11.0, FontWeight::Regular, false)
         );
         let f = FontSpec::parse("DejaVu Sans Mono Bold Italic 10.5");
         assert_eq!(
-            (f.family.as_str(), f.size_pt, f.bold, f.italic),
-            ("DejaVu Sans Mono", 10.5, true, true)
+            (f.family.as_str(), f.size_pt, f.weight, f.italic),
+            ("DejaVu Sans Mono", 10.5, FontWeight::Bold, true)
         );
         let f = FontSpec::parse("Fira Code, monospace 12");
         assert_eq!((f.family.as_str(), f.size_pt), ("Fira Code", 12.0));
@@ -911,8 +1000,8 @@ mod tests {
         assert_eq!((f.family.as_str(), f.size_pt), ("Sans", 12.0));
         let f = FontSpec::parse("Bold");
         assert_eq!(
-            (f.family.as_str(), f.size_pt, f.bold),
-            ("Bold", 11.0, false)
+            (f.family.as_str(), f.size_pt, f.weight),
+            ("Bold", 11.0, FontWeight::Regular)
         );
         let f = FontSpec::parse("");
         assert_eq!((f.family.as_str(), f.size_pt), ("monospace", 11.0));

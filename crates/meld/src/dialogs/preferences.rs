@@ -20,7 +20,7 @@ use iced::widget::{
 use iced::{Background, Border, Element, Length, Task, Theme};
 use meld_config::settings::{DEFAULT_LINE_HEIGHT, DIFF_COLOR_OPACITY_RANGE, LINE_HEIGHT_RANGE};
 use meld_config::{
-    DiffColorMode, DiffSide, FilterSetting, FolderColumn, FontSpec, MergeFileOrder,
+    DiffColorMode, DiffSide, FilterSetting, FolderColumn, FontSpec, FontWeight, MergeFileOrder,
     OverviewMapStyle, Settings, StyleAttr, StyleVariant, TIMESTAMP_RESOLUTIONS, WrapMode,
 };
 
@@ -268,6 +268,7 @@ pub enum Choice {
     LeftIsLocal(bool),
     MergeFileOrder(MergeFileOrder),
     FontFamily(String),
+    FontWeight(FontWeight),
 }
 
 /// Which filter list a [`FilterAction`] applies to.
@@ -577,6 +578,12 @@ impl Preferences {
                         self.font_family_draft = None;
                         edit_font(settings, |spec| spec.family = family);
                     }
+                    Choice::FontWeight(weight) => {
+                        if settings.use_system_font {
+                            return Outcome::changed(false);
+                        }
+                        edit_font(settings, |spec| spec.weight = weight);
+                    }
                 }
                 Outcome::changed(true)
             }
@@ -807,6 +814,19 @@ impl Preferences {
                         .padding([5, 8])
                         .width(260),
                     true,
+                ),
+                choice_row(
+                    tr!("Font Weight"),
+                    None,
+                    vec![
+                        (FontWeight::Light, tr!("Light")),
+                        (FontWeight::Regular, tr!("Regular")),
+                        (FontWeight::Medium, tr!("Medium")),
+                        (FontWeight::Semibold, tr!("Semibold")),
+                        (FontWeight::Bold, tr!("Bold")),
+                    ],
+                    &font.weight,
+                    Choice::FontWeight,
                 ),
             ],
         );
@@ -1445,26 +1465,7 @@ fn edit_font(settings: &mut Settings, edit: impl FnOnce(&mut FontSpec)) {
 /// A family whose last word would be read as a style or size (e.g.
 /// "Iosevka 2") is followed by a comma, as Pango does.
 pub fn font_string(spec: &FontSpec) -> String {
-    let family = spec.family.split_whitespace().collect::<Vec<_>>().join(" ");
-    let family = if family.is_empty() {
-        "Monospace".to_string()
-    } else {
-        family
-    };
-    let mut styles = String::new();
-    if spec.bold {
-        styles.push_str(" Bold");
-    }
-    if spec.italic {
-        styles.push_str(" Italic");
-    }
-    let size = format_points(spec.size_pt);
-    let plain = format!("{family}{styles} {size}");
-    if FontSpec::parse(&plain).family == family {
-        plain
-    } else {
-        format!("{family},{styles} {size}")
-    }
+    spec.to_string()
 }
 
 /// At least two decimal places, without hiding accepted precision.
@@ -2707,7 +2708,11 @@ mod tests {
         FontSpec {
             family: family.into(),
             size_pt: size,
-            bold,
+            weight: if bold {
+                FontWeight::Bold
+            } else {
+                FontWeight::Regular
+            },
             italic,
         }
     }
@@ -2796,6 +2801,114 @@ mod tests {
                 .changed
         );
         assert_eq!(prefs.line_height_value(&shared.settings), "1.40");
+    }
+
+    #[test]
+    fn custom_weight_resolves_for_generic_and_named_fonts() {
+        use iced::font::{Family, Style, Weight};
+
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        for (style, weight) in [
+            ("Light", Weight::Light),
+            ("Regular", Weight::Normal),
+            ("Medium", Weight::Medium),
+            ("Semibold", Weight::Semibold),
+            ("Bold", Weight::Bold),
+        ] {
+            for (name, family) in [
+                ("Monospace", Family::Monospace),
+                ("Fira Code", Family::Name("Fira Code")),
+            ] {
+                shared.settings.custom_font = format!("{name} {style} Italic 10.5");
+                shared.refresh_theme();
+                let font = shared.mono_font();
+                assert_eq!(font.family, family);
+                assert_eq!(font.style, Style::Italic);
+                assert_eq!(font.weight, weight, "{name} {style}");
+                assert_eq!(shared.mono_size(), 14.0);
+            }
+        }
+    }
+
+    #[test]
+    fn choosing_custom_weight_updates_the_font_and_preserves_other_attributes() {
+        let mut shared = Shared::for_test();
+        shared.settings.custom_font = "Foo Light, Bold Italic 10.625".into();
+        let mut prefs = Preferences::new(&shared);
+        let mut expected = shared.settings.clone();
+        let light = Message::Choose(Choice::FontWeight(FontWeight::Light));
+
+        assert!(!prefs.update(light, &mut shared).changed);
+        assert_eq!(shared.settings, expected);
+        let toggle = |enabled| Message::Bool(BoolKey::CustomFont, enabled);
+        assert!(prefs.update(toggle(true), &mut shared).changed);
+        expected.use_system_font = false;
+
+        for (weight, style, rendered) in [
+            (FontWeight::Light, " Light", iced::font::Weight::Light),
+            (FontWeight::Regular, "", iced::font::Weight::Normal),
+            (FontWeight::Medium, " Medium", iced::font::Weight::Medium),
+            (
+                FontWeight::Semibold,
+                " Semi-Bold",
+                iced::font::Weight::Semibold,
+            ),
+            (FontWeight::Bold, " Bold", iced::font::Weight::Bold),
+        ] {
+            let message = Message::Choose(Choice::FontWeight(weight));
+            assert!(prefs.update(message, &mut shared).changed, "{weight:?}");
+            expected.custom_font = format!("Foo Light,{style} Italic 10.625");
+            assert_eq!(shared.settings, expected);
+            let saved = shared.settings.to_toml_string().unwrap();
+            shared.settings = Settings::from_toml_str(&saved).unwrap();
+            shared.refresh_theme();
+            let font = shared.mono_font();
+            assert_eq!(font.family, iced::font::Family::Name("Foo Light"));
+            assert_eq!(font.weight, rendered);
+            assert_eq!(font.style, iced::font::Style::Italic);
+        }
+
+        assert!(prefs.update(toggle(false), &mut shared).changed);
+        expected.use_system_font = true;
+        assert_eq!(shared.settings, expected);
+        shared.refresh_theme();
+        let system = if cfg!(windows) {
+            iced::Font::with_name("Consolas")
+        } else {
+            iced::Font::MONOSPACE
+        };
+        assert_eq!(shared.mono_font(), system);
+    }
+
+    #[test]
+    fn font_family_and_size_edits_keep_the_custom_weight() {
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        shared.settings.custom_font = "Fira Code Medium Italic 10.625".into();
+        let mut prefs = Preferences::new(&shared);
+
+        for (message, description) in [
+            (
+                Message::FontFamilyInput("Foo Light".into()),
+                "Foo Light, Medium Italic 10.625",
+            ),
+            (
+                Message::FontSizeInput("12.125".into()),
+                "Foo Light, Medium Italic 12.125",
+            ),
+            (Message::FontSizeStep(1), "Foo Light, Medium Italic 13.125"),
+            (
+                Message::Choose(Choice::FontFamily("Hack".into())),
+                "Hack Medium Italic 13.125",
+            ),
+        ] {
+            assert!(prefs.update(message, &mut shared).changed);
+            assert_eq!(shared.settings.custom_font, description);
+            shared.refresh_theme();
+            assert_eq!(shared.mono_font().weight, iced::font::Weight::Medium);
+            assert_eq!(shared.mono_font().style, iced::font::Style::Italic);
+        }
     }
 
     #[test]

@@ -25,6 +25,10 @@
     <p>Enter a multiplier from 1.00 to 2.50, or use the minus and plus buttons
        to change it by 0.05. Select <gui>Reset</gui> to return to 1.35.
        The code sample and open comparisons update as you make changes.</p>
+    <p>Turn on <gui>Use Custom Font</gui> to set <gui>Font Weight</gui>.
+       Choose Light, Regular, Medium, Semibold, or Bold.
+       This setting changes the code sample and open file comparisons.
+       It does not change the system font.</p>
   </item>
   <item>
     <title>Editor command</title>

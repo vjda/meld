@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use iced::{Color, Font, Theme};
 use meld_config::{
-    ComparisonType, RecentComparison, RecentComparisons, Rgba, SchemeManager, Settings, StyleAttr,
+    ComparisonType, FontWeight, RecentComparison, RecentComparisons, Rgba, SchemeManager, Settings,
+    StyleAttr,
 };
 use meld_widgets::Metrics;
 
@@ -126,9 +127,13 @@ impl Shared {
             "monospace" | "mono" => Font::MONOSPACE,
             _ => Font::with_name(intern(&spec.family)),
         };
-        if spec.bold {
-            self.mono_font.weight = iced::font::Weight::Bold;
-        }
+        self.mono_font.weight = match spec.weight {
+            FontWeight::Light => iced::font::Weight::Light,
+            FontWeight::Regular => iced::font::Weight::Normal,
+            FontWeight::Medium => iced::font::Weight::Medium,
+            FontWeight::Semibold => iced::font::Weight::Semibold,
+            FontWeight::Bold => iced::font::Weight::Bold,
+        };
         if spec.italic {
             self.mono_font.style = iced::font::Style::Italic;
         }
@@ -191,6 +196,31 @@ fn apply_shortcut_edit(
     *settings = next_settings;
     *bindings = candidate;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn system_font_keeps_legacy_weight_resolution() {
+    use iced::font::{Family, Style, Weight};
+
+    let mut shared = Shared::for_test();
+    shared.settings.custom_font = "Fira Code Bold Italic 10.5".into();
+    for (description, weight, size) in [
+        ("Monospace Medium Italic 12", Weight::Normal, 16.0),
+        ("Monospace Semibold Italic 12.75", Weight::Bold, 17.0),
+    ] {
+        shared.system_monospace = Some(description.into());
+        shared.refresh_theme();
+        if cfg!(windows) {
+            assert_eq!(shared.mono_font(), Font::with_name("Consolas"));
+            assert_eq!(shared.mono_size(), 15.0);
+        } else {
+            assert_eq!(shared.mono_font().family, Family::Monospace);
+            assert_eq!(shared.mono_font().weight, weight);
+            assert_eq!(shared.mono_font().style, Style::Italic);
+            assert_eq!(shared.mono_size(), size);
+        }
+    }
 }
 
 #[cfg(test)]

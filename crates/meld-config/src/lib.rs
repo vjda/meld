@@ -30,8 +30,8 @@
 //! - Enum-typed keys: [`StyleVariant`], [`WrapMode`], [`OverviewMapStyle`],
 //!   [`MergeFileOrder`], [`DiffColorMode`]; list keys: [`FilterSetting`],
 //!   [`FolderColumn`]; [`WindowState`]; Preferences choices [`TIMESTAMP_RESOLUTIONS`] and `label()`s.
-//! - `FontSpec::parse(&str) -> FontSpec { family, size_pt, bold, italic }`
-//!   for Pango font strings.
+//! - `FontSpec::parse(&str) -> FontSpec { family, size_pt, weight, italic }`
+//!   for Pango font strings, with the corresponding [`FontWeight`].
 //!
 //! Recent comparisons:
 //! - `RecentComparisons::load()`, `load_from(path)`, `save()`, `save_to(path)`,
@@ -82,7 +82,7 @@ pub use recent::{
 };
 pub use scheme::{SchemeInfo, SchemeManager, Style, StyleAttr, StyleScheme, Underline, Variant};
 pub use settings::{
-    FilterSetting, FolderColumn, FontSpec, MergeFileOrder, OverviewMapStyle, Settings,
+    FilterSetting, FolderColumn, FontSpec, FontWeight, MergeFileOrder, OverviewMapStyle, Settings,
     StyleVariant, TIMESTAMP_RESOLUTIONS, WindowState, WrapMode, settings_path,
 };
 pub use style::{ChunkColors, ChunkTag, DiffColors, StatusColors, Theme};
