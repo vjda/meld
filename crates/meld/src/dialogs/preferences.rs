@@ -12,10 +12,11 @@
 //! the syntax rules of Python's `re` module (see [`check_regex`]).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use iced::widget::{
-    Id, button, checkbox, column, container, mouse_area, pick_list, row, scrollable, space, text,
-    text_input, toggler, tooltip,
+    Id, button, checkbox, column, container, mouse_area, pick_list, rich_text, row, scrollable,
+    space, span, text, text_input, toggler, tooltip,
 };
 use iced::{Background, Border, Element, Length, Task, Theme};
 use meld_config::settings::{DEFAULT_LINE_HEIGHT, DIFF_COLOR_OPACITY_RANGE, LINE_HEIGHT_RANGE};
@@ -23,8 +24,9 @@ use meld_config::{
     DiffColorMode, DiffSide, FilterSetting, FolderColumn, FontSpec, FontWeight, MergeFileOrder,
     OverviewMapStyle, Settings, StyleAttr, StyleVariant, TIMESTAMP_RESOLUTIONS, WrapMode,
 };
+use meld_widgets::{Highlighter, SyntaxStyle, highlight::style_fallback};
 
-use crate::shared::Shared;
+use crate::shared::{Shared, color};
 use crate::ui::{self, icon};
 
 const FONT_FAMILY_INPUT: &str = "prefs-font-family";
@@ -1004,28 +1006,6 @@ impl Preferences {
             .align_y(iced::Center),
             true,
         );
-        let metrics = shared.editor_metrics();
-        let preview = container(
-            scrollable(
-                container(
-                    text(FONT_PREVIEW)
-                        .font(shared.mono_font())
-                        .size(metrics.text_size)
-                        .line_height(text::LineHeight::Absolute(iced::Pixels(
-                            metrics.line_height,
-                        )))
-                        .wrapping(text::Wrapping::None),
-                )
-                .padding([10, 14]),
-            )
-            .direction(scrollable::Direction::Both {
-                vertical: Default::default(),
-                horizontal: Default::default(),
-            })
-            .width(Length::Fill)
-            .height(Length::Shrink),
-        )
-        .max_height(190);
 
         let current_scheme = self.schemes.iter().find(|c| c.id == s.style_scheme);
         let scheme_pick = pick_list(
@@ -1139,7 +1119,7 @@ impl Preferences {
             group(
                 Some(tr!("Editor Font")),
                 None,
-                vec![custom_font, line_height, preview.into()]
+                vec![custom_font, line_height, font_preview(shared)]
             ),
             group(None, None, vec![syntax, diff_colors]),
             group(None, None, vec![wrap]),
@@ -1605,6 +1585,90 @@ impl Preferences {
             enabled,
         )
     }
+}
+
+// Parse the fixed sample once. Resolve colors at view time so scheme changes are live.
+static PREVIEW_TOKENS: LazyLock<Vec<(&str, Option<SyntaxStyle>)>> = LazyLock::new(|| {
+    let lines: Vec<_> = FONT_PREVIEW.lines().map(str::to_owned).collect();
+    let highlighter = Highlighter::for_language("rust");
+    highlighter.highlight_visible(&lines, 0..lines.len(), None);
+
+    let mut tokens = Vec::new();
+    for (i, line) in FONT_PREVIEW.split_inclusive('\n').enumerate() {
+        // Highlight spans use character columns, not byte offsets.
+        let offsets: Vec<_> = line
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain([line.len()])
+            .collect();
+        let mut cursor = 0;
+        highlighter.with_line_spans(i, |spans| {
+            for s in spans {
+                let start = offsets[s.start as usize];
+                let end = offsets[s.end as usize];
+                if cursor < start {
+                    tokens.push((&line[cursor..start], None));
+                }
+                tokens.push((&line[start..end], Some(s.style)));
+                cursor = end;
+            }
+        });
+        if cursor < line.len() {
+            tokens.push((&line[cursor..], None));
+        }
+    }
+    tokens
+});
+
+fn font_preview(shared: &Shared) -> Element<'_, Message> {
+    let metrics = shared.editor_metrics();
+    let scheme = shared.style.scheme();
+    let spans: Vec<text::Span<'_, (), iced::Font>> = if shared.settings.highlight_syntax {
+        PREVIEW_TOKENS
+            .iter()
+            .map(|&(part, style)| {
+                let foreground = style.and_then(|s| {
+                    std::iter::successors(Some(s.name()), |name| style_fallback(name))
+                        .find_map(|name| scheme.style(name))?
+                        .foreground
+                });
+                // Scheme font overrides would hide the weight and slant being previewed.
+                match foreground {
+                    Some(fg) => span(part).color(color(fg)),
+                    None => span(part),
+                }
+            })
+            .collect()
+    } else {
+        vec![span(FONT_PREVIEW)]
+    };
+    container(
+        scrollable(
+            container(
+                rich_text(spans)
+                    .font(shared.mono_font())
+                    .size(metrics.text_size)
+                    .line_height(text::LineHeight::Absolute(iced::Pixels(
+                        metrics.line_height,
+                    )))
+                    .wrapping(text::Wrapping::None),
+            )
+            .padding([10, 14]),
+        )
+        .direction(scrollable::Direction::Both {
+            vertical: Default::default(),
+            horizontal: Default::default(),
+        })
+        .width(Length::Fill)
+        .height(Length::Shrink),
+    )
+    .max_height(190)
+    .style(|theme: &Theme| container::Style {
+        text_color: Some(theme.palette().text),
+        background: Some(Background::Color(theme.palette().background)),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 fn renderer_font_families() -> Vec<String> {
@@ -2899,6 +2963,71 @@ mod tests {
                 FontWeight::Regular
             },
             italic,
+        }
+    }
+
+    #[test]
+    fn font_preview_tracks_editor_colors_and_the_syntax_toggle() {
+        use iced::advanced::layout::{Layout, Limits};
+        use iced::advanced::mouse;
+        use iced::advanced::renderer::{Headless, Style};
+        use iced::advanced::widget::Tree;
+        use iced::{Color, Font, Pixels, Rectangle, Renderer, Size};
+
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        shared.settings.custom_font = "Monospace Medium Italic 13".into();
+        shared.settings.line_height = 1.60;
+        let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut tree = Tree::empty();
+        for (scheme, variant, highlight) in [
+            ("meld-lens-light", StyleVariant::ForceLight, true),
+            ("meld-lens-light", StyleVariant::ForceDark, true),
+            ("meld-monokai", StyleVariant::ForceDark, true),
+            ("meld-monokai", StyleVariant::ForceDark, false),
+        ] {
+            shared.settings.style_scheme = scheme.into();
+            shared.settings.style_variant = variant;
+            shared.settings.highlight_syntax = highlight;
+            shared.refresh_theme();
+            let size = Size::new(900.0, 190.0);
+            let mut view = font_preview(&shared);
+            let widget = view.as_widget_mut();
+            tree.diff(&*widget);
+            let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            assert_eq!(
+                node.size().height,
+                20.0 + 6.0 * shared.editor_metrics().line_height
+            );
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &shared.theme,
+                &Style::default(),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(size),
+            );
+            let pixels = renderer.screenshot(Size::new(900, 190), 1.0, Color::TRANSPARENT);
+            let expected = |name, attr| shared.scheme_color(name, attr).unwrap().into_rgba8();
+            assert_eq!(&pixels[..4], expected("text", StyleAttr::Background));
+            for (name, visible) in [
+                ("text", true),
+                ("def:comment", highlight),
+                ("def:string", highlight),
+            ] {
+                let fg = expected(name, StyleAttr::Foreground);
+                assert_eq!(
+                    pixels.chunks_exact(4).any(|pixel| pixel == fg),
+                    visible,
+                    "{name} in {scheme} ({variant:?}, highlighting: {highlight})"
+                );
+            }
         }
     }
 
