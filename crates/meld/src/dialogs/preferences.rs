@@ -24,7 +24,7 @@ use meld_config::{
     DiffColorMode, DiffSide, FilterSetting, FolderColumn, FontSpec, FontWeight, MergeFileOrder,
     OverviewMapStyle, Settings, StyleAttr, StyleVariant, TIMESTAMP_RESOLUTIONS, WrapMode,
 };
-use meld_widgets::{Highlighter, SyntaxStyle, highlight::style_fallback};
+use meld_widgets::{Highlighter, Metrics, SyntaxStyle, highlight::style_fallback};
 
 use crate::shared::{Shared, color};
 use crate::ui::{self, icon};
@@ -47,8 +47,8 @@ const TIMESTAMP_LABELS: [&str; 5] = [
 const FONT_SIZE_RANGE: (f32, f32) = (4.0, 96.0);
 
 const FONT_PREVIEW: &str = r#"fn sample() {
-    // The quick brown fox jumps
-    // over the lazy dog.
+    // The quick brown fox jumps over the lazy dog.
+    // => <= == >=
     let glyphs = "Il1 O0 0123456789 {}[]()";
     assert!(glyphs.contains('I') && glyphs.contains('1'));
 }"#;
@@ -986,6 +986,7 @@ impl Preferences {
                 ),
             ],
         );
+        let metrics = shared.editor_metrics();
         let line_height = setting_row(
             tr!("Line Height"),
             Some(tr!("Space between editor lines")),
@@ -997,6 +998,7 @@ impl Preferences {
                     Message::LineHeightInput,
                     true,
                 ),
+                text(tr!("{} px", metrics.line_height)).size(13).width(48),
                 button(text(tr!("Reset")).size(14))
                     .padding([4, 8])
                     .style(button::secondary)
@@ -1119,7 +1121,7 @@ impl Preferences {
             group(
                 Some(tr!("Editor Font")),
                 None,
-                vec![custom_font, line_height, font_preview(shared)]
+                vec![custom_font, line_height, font_preview(shared, metrics)]
             ),
             group(None, None, vec![syntax, diff_colors]),
             group(None, None, vec![wrap]),
@@ -1620,8 +1622,7 @@ static PREVIEW_TOKENS: LazyLock<Vec<(&str, Option<SyntaxStyle>)>> = LazyLock::ne
     tokens
 });
 
-fn font_preview(shared: &Shared) -> Element<'_, Message> {
-    let metrics = shared.editor_metrics();
+fn font_preview(shared: &Shared, metrics: Metrics) -> Element<'_, Message> {
     let scheme = shared.style.scheme();
     let spans: Vec<text::Span<'_, (), iced::Font>> = if shared.settings.highlight_syntax {
         PREVIEW_TOKENS
@@ -2966,24 +2967,99 @@ mod tests {
         }
     }
 
+    fn preview_renderer() -> iced::Renderer {
+        use iced::advanced::renderer::Headless;
+        use iced::{Font, Pixels, Renderer};
+
+        iced::futures::executor::block_on(<Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer")
+    }
+
+    #[test]
+    fn line_height_shows_the_same_pixels_for_steps_that_round_together() {
+        use iced::advanced::layout::{Layout, Limits};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::{Rectangle, Size};
+
+        struct Labels(Vec<String>);
+        impl Operation for Labels {
+            fn traverse(&mut self, children: &mut dyn FnMut(&mut dyn Operation)) {
+                children(self);
+            }
+
+            fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        shared.settings.custom_font = "JetBrains Mono 11".into();
+        let mut prefs = Preferences::new(&shared);
+        let renderer = preview_renderer();
+        let size = Size::new(DIALOG_WIDTH, DIALOG_HEIGHT);
+        let mut tree = Tree::empty();
+        let mut check = |message, multiplier, pixels| {
+            assert!(prefs.update(message, &mut shared).changed);
+            assert_eq!(shared.settings.line_height, multiplier);
+            let mut view = prefs.view(&shared);
+            let widget = view.as_widget_mut();
+            tree.diff(&*widget);
+            let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            let mut labels = Labels(Vec::new());
+            widget.operate(&mut tree, Layout::new(&node), &renderer, &mut labels);
+            assert!(
+                labels.0.contains(&tr!("{} px", pixels)),
+                "{multiplier:.2} should show {pixels} px"
+            );
+        };
+        for (start, next, pixels) in [
+            (1.10, 1.15, 17),
+            (1.30, 1.35, 20),
+            (1.50, 1.55, 23),
+            (1.70, 1.75, 26),
+            (1.90, 1.95, 29),
+            (2.05, 2.10, 31),
+            (2.30, 2.35, 35),
+        ] {
+            check(
+                Message::LineHeightInput(format!("{start:.2}")),
+                start,
+                pixels,
+            );
+            check(Message::LineHeightStep(1), next, pixels);
+        }
+        check(Message::LineHeightReset, 1.35, 20);
+    }
+
+    #[test]
+    fn font_sample_keeps_ascii_ligature_pairs_together_with_and_without_highlighting() {
+        for pair in ["=>", "<=", "==", ">="] {
+            assert!(FONT_PREVIEW.contains(pair), "missing {pair} in plain text");
+            assert!(
+                PREVIEW_TOKENS.iter().any(|(part, _)| part.contains(pair)),
+                "missing or split {pair} in highlighted text"
+            );
+        }
+    }
+
     #[test]
     fn font_preview_tracks_editor_colors_and_the_syntax_toggle() {
         use iced::advanced::layout::{Layout, Limits};
         use iced::advanced::mouse;
         use iced::advanced::renderer::{Headless, Style};
         use iced::advanced::widget::Tree;
-        use iced::{Color, Font, Pixels, Rectangle, Renderer, Size};
+        use iced::{Color, Rectangle, Size};
 
         let mut shared = Shared::for_test();
         shared.settings.use_system_font = false;
         shared.settings.custom_font = "Monospace Medium Italic 13".into();
         shared.settings.line_height = 1.60;
-        let mut renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
-            Font::DEFAULT,
-            Pixels(16.0),
-            Some("tiny-skia"),
-        ))
-        .expect("software renderer");
+        let mut renderer = preview_renderer();
         let mut tree = Tree::empty();
         for (scheme, variant, highlight) in [
             ("meld-lens-light", StyleVariant::ForceLight, true),
@@ -2996,7 +3072,7 @@ mod tests {
             shared.settings.highlight_syntax = highlight;
             shared.refresh_theme();
             let size = Size::new(900.0, 190.0);
-            let mut view = font_preview(&shared);
+            let mut view = font_preview(&shared, shared.editor_metrics());
             let widget = view.as_widget_mut();
             tree.diff(&*widget);
             let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));

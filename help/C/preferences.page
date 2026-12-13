@@ -25,9 +25,14 @@
     <p>Enter a multiplier from 1.00 to 2.50, or use the minus and plus buttons
        to change it by 0.05. Select <gui>Reset</gui> to return to 1.35.
        The code sample and open comparisons update as you make changes.</p>
+    <p>The value in <gui>px</gui> shows the line height at the current font size
+       and zoom level. Meld rounds this height to whole pixels, so adjacent
+       multipliers can produce the same height.</p>
     <p>The sample uses the editor background. Turn on <gui>Use syntax highlighting</gui>
        to preview the colors from <gui>Color Scheme</gui>. The sample keeps your
        font weight and italic style, even if the scheme specifies other styles.</p>
+    <p>Compare <code>=&gt; &lt;= == &gt;=</code> as you switch fonts. Some fonts
+       join these character pairs into ligatures. Others show separate characters.</p>
     <p>Turn on <gui>Use Custom Font</gui> to change the font family, size,
        or weight.</p>
     <p>In <gui>Font Family</gui>, select <gui>Browse</gui> to see monospaced
