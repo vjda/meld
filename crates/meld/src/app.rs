@@ -656,6 +656,24 @@ impl Meld {
         }))
     }
 
+    fn file_diff_key_observer(
+        &self,
+    ) -> fn(iced::Event, iced::event::Status, window::Id) -> Option<Message> {
+        if self.chooser.is_none() && matches!(self.dialog, Some(Dialog::Preferences(_))) {
+            // Select the filter at event time, before a queued modal close can run.
+            |event, status, window| {
+                observe_file_diff_key(event, status, window).filter(|message| {
+                    !matches!(
+                        message,
+                        Message::FileDiffKey(_, _, views::filediff::Message::CapturedEscape)
+                    )
+                })
+            }
+        } else {
+            observe_file_diff_key
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             keyboard::listen().filter_map(|event| match event {
@@ -680,20 +698,7 @@ impl Meld {
                 .iter()
                 .any(|entry| matches!(entry.tab, Tab::File(_) | Tab::Git(_)))
         {
-            subs.push(iced::event::listen_with(|event, status, _window| {
-                let iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key,
-                    modifiers,
-                    physical_key,
-                    repeat,
-                    ..
-                }) = event
-                else {
-                    return None;
-                };
-                views::filediff::observed_key(&key, modifiers, status)
-                    .map(|message| Message::FileDiffKey(physical_key, repeat, message))
-            }));
+            subs.push(iced::event::listen_with(self.file_diff_key_observer()));
         }
         for entry in &self.tabs {
             let id = entry.id;
@@ -966,6 +971,25 @@ impl Meld {
     }
 }
 
+fn observe_file_diff_key(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        physical_key,
+        repeat,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    views::filediff::observed_key(&key, modifiers, status)
+        .map(|message| Message::FileDiffKey(physical_key, repeat, message))
+}
+
 // Outer option is event ownership; the inner option is the only message,
 // if any, an intercepted event may publish. Retain intercepted physical
 // keys until their next fresh press so a key held at mouse-close cannot replay.
@@ -1224,6 +1248,322 @@ mod tests {
         assert!(observed_key(&insert, empty, Status::Ignored).is_some());
         assert!(observed_key(&insert, empty, Status::Captured).is_none());
         assert!(observed_key(&insert, Modifiers::SHIFT, Status::Ignored).is_none());
+    }
+
+    use super::*;
+    use crate::dialogs::preferences::Message as Pref;
+    use iced::advanced::layout::{Layout, Limits};
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{Id, Operation, Tree, operation};
+    use iced::advanced::{Shell, clipboard, mouse};
+    use iced::event::Status;
+    use iced::keyboard::{Key, Modifiers, key::Named};
+    use iced::{Font, Pixels, Point, Rectangle, Renderer};
+
+    const TEST_WINDOW_SIZE: Size = Size::new(900.0, 640.0);
+    const FAMILY_INPUT: &str = "prefs-font-family";
+
+    fn font_preferences_app() -> Meld {
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        shared.settings.custom_font = "Fira Code Medium Italic 10.625".into();
+        Meld {
+            shared,
+            tabs: Vec::new(),
+            active: None,
+            next_id: 1,
+            open_menu: None,
+            dialog: None,
+            recorded_keys: RefCell::default(),
+            chooser: None,
+            notice: None,
+            fullscreen: false,
+            window: None,
+            quitting: false,
+        }
+    }
+
+    fn key_press(key: Key, text: Option<&str>) -> iced::Event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: text.map(Into::into),
+            repeat: false,
+        })
+    }
+
+    struct KeyboardFrame {
+        tree: Tree,
+        renderer: Renderer,
+    }
+
+    impl KeyboardFrame {
+        fn new() -> Self {
+            Self {
+                tree: Tree::empty(),
+                renderer: iced::futures::executor::block_on(<Renderer as Headless>::new(
+                    Font::DEFAULT,
+                    Pixels(16.0),
+                    Some("tiny-skia"),
+                ))
+                .expect("software renderer"),
+            }
+        }
+
+        fn layout(&mut self, view: &mut Element<'_, Message>) -> iced::advanced::layout::Node {
+            let widget = view.as_widget_mut();
+            self.tree.diff(&*widget);
+            widget.layout(
+                &mut self.tree,
+                &self.renderer,
+                &Limits::new(Size::ZERO, TEST_WINDOW_SIZE),
+            )
+        }
+
+        fn operate(
+            &mut self,
+            view: &mut Element<'_, Message>,
+            layout: Layout<'_>,
+            operation: &mut dyn Operation,
+        ) {
+            view.as_widget_mut()
+                .operate(&mut self.tree, layout, &self.renderer, operation);
+        }
+
+        fn send(
+            &mut self,
+            view: &mut Element<'_, Message>,
+            layout: Layout<'_>,
+            event: &iced::Event,
+            cursor: mouse::Cursor,
+            messages: &mut Vec<Message>,
+        ) -> Status {
+            let mut shell = Shell::new(messages);
+            view.as_widget_mut().update(
+                &mut self.tree,
+                event,
+                layout,
+                cursor,
+                &self.renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(TEST_WINDOW_SIZE),
+            );
+            if shell.is_event_captured() {
+                Status::Captured
+            } else {
+                Status::Ignored
+            }
+        }
+
+        fn focus_count(&mut self, mut view: Element<'_, Message>) -> usize {
+            let node = self.layout(&mut view);
+            let mut count = operation::focusable::count();
+            self.operate(
+                &mut view,
+                Layout::new(&node),
+                &mut operation::black_box(&mut count),
+            );
+            let operation::Outcome::Some(count) = count.finish() else {
+                panic!("expected a widget focus count");
+            };
+            count.total
+        }
+    }
+
+    #[test]
+    fn font_family_enter_confirms_a_first_edit_in_the_same_widget_batch() {
+        let mut app = font_preferences_app();
+        let _ = app.update(Message::ShowDialog(DialogKind::Preferences));
+        let mut frame = KeyboardFrame::new();
+        let mut messages = Vec::new();
+        {
+            let mut view = app.view();
+            let node = frame.layout(&mut view);
+            let layout = Layout::new(&node);
+            frame.operate(
+                &mut view,
+                layout,
+                &mut operation::focusable::focus(Id::new(FAMILY_INPUT)),
+            );
+            for event in [
+                key_press(Key::Character("x".into()), Some("x")),
+                key_press(Key::Named(Named::Enter), None),
+            ] {
+                assert_eq!(
+                    frame.send(
+                        &mut view,
+                        layout,
+                        &event,
+                        mouse::Cursor::Unavailable,
+                        &mut messages
+                    ),
+                    Status::Captured
+                );
+            }
+        }
+
+        // The window applies queued messages after delivering both events to the view.
+        assert_eq!(messages.len(), 2);
+        let Some(Dialog::Preferences(prefs)) = &mut app.dialog else {
+            panic!("expected preferences");
+        };
+        let mut changes = Vec::new();
+        for message in messages {
+            let Message::Preferences(message) = message else {
+                panic!("unexpected key message: {message:?}");
+            };
+            changes.push(prefs.update(message, &mut app.shared).changed);
+        }
+        assert_eq!(
+            app.shared.settings.custom_font,
+            "Fira Codex Medium Italic 10.625"
+        );
+        assert_eq!(changes, [false, true]);
+        assert!(
+            !prefs
+                .update(Pref::SubmitFontFamily, &mut app.shared)
+                .changed
+        );
+    }
+
+    #[test]
+    fn preferences_escape_does_not_close_find_on_an_inactive_tab() {
+        let mut app = font_preferences_app();
+        let _ = app.update(Message::Command(Command::NewBlankFile2Way));
+        let file = app.active.unwrap();
+        let mut find_frame = KeyboardFrame::new();
+        let closed_find = find_frame.focus_count(app.view());
+        let _ = app.update(Message::Command(Command::Find));
+        let open_find = find_frame.focus_count(app.view());
+        assert!(open_find > closed_find, "Find adds a focusable input");
+        let _ = app.update(Message::NewTab);
+        let blank = app.active.unwrap();
+        assert_ne!(blank, file);
+
+        let mut frame = KeyboardFrame::new();
+        let escape = key_press(Key::Named(Named::Escape), None);
+        let insert = key_press(Key::Named(Named::Insert), None);
+        let window = window::Id::unique();
+        for (browse, blur) in [(true, true), (true, false), (false, false)] {
+            let _ = app.update(Message::ShowDialog(DialogKind::Preferences));
+            if browse {
+                let _ = app.update(Message::Preferences(Pref::BrowseFontFamilies));
+            }
+            let observer = app.file_diff_key_observer();
+            let mut messages = Vec::new();
+            let (arrow_status, status) = {
+                let mut view = app.view();
+                let node = frame.layout(&mut view);
+                let layout = Layout::new(&node);
+                let id = Id::new(FAMILY_INPUT);
+                frame.operate(
+                    &mut view,
+                    layout,
+                    &mut operation::focusable::focus(id.clone()),
+                );
+                if blur {
+                    // Click the labels to the left of the editor controls.
+                    frame.send(
+                        &mut view,
+                        layout,
+                        &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                        mouse::Cursor::Available(Point::new(260.0, 220.0)),
+                        &mut messages,
+                    );
+                }
+                let mut focused = operation::focusable::is_focused(id);
+                frame.operate(&mut view, layout, &mut operation::black_box(&mut focused));
+                assert!(
+                    matches!(focused.finish(), operation::Outcome::Some(value) if value != blur)
+                );
+                assert!(
+                    messages.is_empty(),
+                    "the blur click must not send a message"
+                );
+                let arrow_status = frame.send(
+                    &mut view,
+                    layout,
+                    &key_press(Key::Named(Named::ArrowDown), None),
+                    mouse::Cursor::Unavailable,
+                    &mut messages,
+                );
+                let status = frame.send(
+                    &mut view,
+                    layout,
+                    &escape,
+                    mouse::Cursor::Unavailable,
+                    &mut messages,
+                );
+                (arrow_status, status)
+            };
+
+            let observed = observer(escape.clone(), status, window);
+            assert_eq!(
+                (arrow_status, status, observed.is_some()),
+                match (browse, blur) {
+                    (_, true) => (Status::Ignored, Status::Ignored, false),
+                    (true, false) => (Status::Captured, Status::Captured, false),
+                    // Without a draft, Iced's text input itself captures Escape.
+                    (false, false) => (Status::Ignored, Status::Captured, false),
+                },
+                "browsing: {browse}, blurred: {blur}, observer output: {observed:?}"
+            );
+            if blur {
+                assert!(messages.is_empty());
+                let _ = app.update(Message::IgnoredKey(
+                    Key::Named(Named::Escape),
+                    Modifiers::empty(),
+                ));
+                assert!(app.dialog.is_none());
+            } else {
+                if browse {
+                    assert!(matches!(
+                        messages.as_slice(),
+                        [
+                            Message::Preferences(Pref::StepFontFamilySuggestion(1)),
+                            Message::Preferences(Pref::CancelFontFamily)
+                        ]
+                    ));
+                } else {
+                    assert!(messages.is_empty());
+                }
+                for message in messages {
+                    let _ = app.update(message);
+                }
+                assert!(matches!(app.dialog, Some(Dialog::Preferences(_))));
+                let _ = app.update(Message::CloseDialog);
+            }
+            // Later messages in the same window batch may follow modal close.
+            assert!(observer(escape.clone(), Status::Captured, window).is_none());
+            assert!(matches!(
+                observer(insert.clone(), Status::Ignored, window),
+                Some(Message::FileDiffKey(..))
+            ));
+            let _ = app.update(Message::SelectTab(file));
+            assert_eq!(find_frame.focus_count(app.view()), open_find);
+            let _ = app.update(Message::SelectTab(blank));
+        }
+        let outside = app.file_diff_key_observer();
+        assert!(matches!(
+            outside(escape.clone(), Status::Captured, window),
+            Some(Message::FileDiffKey(
+                _,
+                _,
+                views::filediff::Message::CapturedEscape
+            ))
+        ));
+        assert!(outside(escape, Status::Ignored, window).is_none());
+        assert!(matches!(
+            outside(insert.clone(), Status::Ignored, window),
+            Some(Message::FileDiffKey(..))
+        ));
+        assert!(outside(insert, Status::Captured, window).is_none());
     }
 
     #[test]

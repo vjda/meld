@@ -265,6 +265,8 @@ struct Pane {
     hover: Vec<meld_widgets::LineHighlight>,
     /// Visual rows when wrapping lines.
     wrap: WrapLayout,
+    /// Scroll position awaiting the pane's first column report after zoom.
+    zoom_scroll: Option<f32>,
     /// Text hidden by text filters, in the lines around the view.
     dimmed: Vec<InlineHighlight>,
     /// Find matches in the lines around the view.
@@ -296,6 +298,7 @@ impl Pane {
             hover_lines: Vec::new(),
             hover: Vec::new(),
             wrap: WrapLayout::default(),
+            zoom_scroll: None,
             dimmed: Vec::new(),
             matches: Vec::new(),
             decorations_key: None,
@@ -647,7 +650,7 @@ impl FileDiff {
         let mut diff = Self::with_settings(
             num_panes,
             &shared.settings,
-            Metrics::new(shared.mono_size()),
+            shared.editor_metrics(),
             shared.mono_font(),
         );
         diff.refresh_styles(shared);
@@ -725,7 +728,7 @@ impl FileDiff {
             pane.buffer
                 .set_indentation(diff.tab_width, diff.insert_spaces);
         }
-        diff.refresh_wraps();
+        diff.refresh_wraps(metrics);
         diff
     }
 
@@ -1054,7 +1057,7 @@ impl FileDiff {
     /// Bookkeeping after every message or command.
     fn after_message(&mut self) {
         self.process_undo_events();
-        self.refresh_wraps();
+        self.refresh_wraps(self.metrics);
         self.ensure_inline_visible();
         self.rebuild_hover();
         self.refresh_decorations();
@@ -1287,7 +1290,6 @@ impl FileDiff {
 
     pub fn settings_changed(&mut self, shared: &Shared) -> Task<Message> {
         let settings = &shared.settings;
-        self.metrics = Metrics::new(shared.mono_size());
         self.font = shared.mono_font();
         self.refresh_styles(shared);
         self.tab_width = settings.indent_width.max(1) as usize;
@@ -1311,7 +1313,7 @@ impl FileDiff {
             self.view_options = view_options;
         }
         self.wrap_setting = settings.wrap_mode;
-        self.refresh_wraps();
+        self.refresh_wraps(shared.editor_metrics());
         self.refresh_decorations();
 
         // `on_text_filters_changed`: refresh only if the active filters
@@ -1554,6 +1556,185 @@ impl NamePatterns {
 
 #[cfg(test)]
 mod tests {
+    use super::{Action, FileDiff, Message, Shared, Size};
+    use meld_config::{Settings, WrapMode};
+
+    fn scrolled_comparison(mode: WrapMode, scroll_y: f32) -> (FileDiff, Shared) {
+        let mut shared = Shared::for_test();
+        shared.settings = Settings::from_toml_str(
+            "use-system-font = false\ncustom-font = 'JetBrains Mono Bold Italic 11'",
+        )
+        .unwrap();
+        shared.settings.wrap_mode = mode;
+        shared.refresh_theme();
+        let mut diff = FileDiff::for_test(1);
+        let mut events = Vec::new();
+        let _ = diff.settings_changed(&shared);
+        let _ = diff.update(
+            Message::Paste(0, Some("short\n01234567890123456789\nlast\n".repeat(4))),
+            &mut shared,
+            &mut events,
+        );
+        for action in [
+            Action::Resized(Size::new(200.0, 100.0)),
+            Action::WrapColumns(10),
+            Action::Scrolled {
+                x: 0.0,
+                y: scroll_y,
+            },
+        ] {
+            let _ = diff.update(Message::Pane(0, action), &mut shared, &mut events);
+        }
+        assert_eq!(diff.pane_geometry(0).unwrap().scroll_y, scroll_y);
+        (diff, shared)
+    }
+
+    #[test]
+    fn live_line_height_keeps_the_top_line_and_fraction_with_or_without_wrap() {
+        for mode in [WrapMode::None, WrapMode::Char] {
+            let wrapped = mode != WrapMode::None;
+            let (mut diff, mut shared) =
+                scrolled_comparison(mode, if wrapped { 50.0 } else { 30.0 });
+            assert_eq!(diff.pane_geometry(0).unwrap().line_height, 20.0);
+            let (font, size) = diff.text_font();
+            assert_eq!(font.family, iced::font::Family::Name("JetBrains Mono"));
+            assert_eq!(font.weight, iced::font::Weight::Bold);
+            assert_eq!(font.style, iced::font::Style::Italic);
+            assert_eq!(size, 15.0);
+
+            shared.settings = Settings::from_toml_str(
+                "line-height = 1.50\nuse-system-font = false\n\
+                 custom-font = 'JetBrains Mono Bold Italic 11'",
+            )
+            .unwrap();
+            shared.settings.wrap_mode = mode;
+            let _ = diff.settings_changed(&shared);
+            let geometry = diff.pane_geometry(0).unwrap();
+            assert_eq!(geometry.line_height, 23.0);
+            assert_eq!(geometry.scroll_y, if wrapped { 57.5 } else { 34.5 });
+            assert_eq!(geometry.line_y(2), 11.5);
+            assert_eq!(diff.text_font(), (font, 15.0));
+
+            shared.settings.show_line_numbers = false;
+            let old_scroll = geometry.scroll_y;
+            let _ = diff.settings_changed(&shared);
+            assert_eq!(diff.pane_geometry(0).unwrap().scroll_y, old_scroll);
+
+            shared.zoom = 1.0;
+            let _ = diff.settings_changed(&shared);
+            assert_eq!(diff.text_font(), (font, 16.0));
+            assert_eq!(diff.pane_geometry(0).unwrap().line_height, 24.0);
+        }
+    }
+
+    #[test]
+    fn repeated_height_and_zoom_changes_preserve_fractional_scroll_anchors() {
+        use crate::dialogs::preferences::{Message as PrefMessage, Preferences};
+
+        let mut round_trips = Vec::new();
+        for (mode, start) in [(WrapMode::None, 39.0), (WrapMode::Char, 59.0)] {
+            let (mut diff, mut shared) = scrolled_comparison(mode, start);
+            let mut prefs = Preferences::new(&shared);
+            for _ in 0..10 {
+                for (message, height) in [
+                    (PrefMessage::LineHeightStep(1), 21.0),
+                    (PrefMessage::LineHeightReset, 20.0),
+                ] {
+                    assert!(prefs.update(message, &mut shared).changed);
+                    let _ = diff.settings_changed(&shared);
+                    assert_eq!(diff.pane_geometry(0).unwrap().line_height, height);
+                }
+            }
+            let after_height = diff.pane_geometry(0).unwrap().scroll_y;
+
+            let _ = diff.update(
+                Message::Pane(0, Action::Scrolled { x: 0.0, y: start }),
+                &mut shared,
+                &mut Vec::new(),
+            );
+            for _ in 0..10 {
+                for (zoom, height) in [(1.0, 22.0), (0.0, 20.0)] {
+                    shared.zoom = zoom;
+                    let _ = diff.settings_changed(&shared);
+                    assert_eq!(diff.pane_geometry(0).unwrap().line_height, height);
+                }
+            }
+            let after_zoom = diff.pane_geometry(0).unwrap().scroll_y;
+            round_trips.push((mode, start, after_height, after_zoom));
+        }
+        assert!(
+            round_trips
+                .iter()
+                .all(|(_, start, after_height, after_zoom)| {
+                    (after_height - start).abs() <= 0.01 && (after_zoom - start).abs() <= 0.01
+                }),
+            "(wrap mode, start, after height changes, after zoom changes): {round_trips:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_preserves_scroll_when_wrap_columns_change_after_layout() {
+        let (mut diff, mut shared) = scrolled_comparison(WrapMode::Char, 19.0);
+        for (zoom, columns) in [(1.0, 9), (0.0, 10)] {
+            shared.zoom = zoom;
+            let _ = diff.settings_changed(&shared);
+            let _ = diff.update(
+                Message::Pane(0, Action::WrapColumns(columns)),
+                &mut shared,
+                &mut Vec::new(),
+            );
+        }
+        assert!((diff.pane_geometry(0).unwrap().scroll_y - 19.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn width_only_reflow_snaps_fractional_scroll_even_after_zoom_settles() {
+        let (mut diff, mut shared) = scrolled_comparison(WrapMode::Char, 19.5);
+        let columns = |n| Message::Pane(0, Action::WrapColumns(n));
+        assert_eq!(diff.pane_geometry(0).unwrap().line_height, 20.0);
+        let _ = diff.update(columns(20), &mut shared, &mut Vec::new());
+        assert_eq!(diff.pane_geometry(0).unwrap().scroll_y, 19.0);
+
+        // A zoom that still fits 20 columns must not affect a later resize.
+        shared.zoom = 1.0;
+        let _ = diff.settings_changed(&shared);
+        let _ = diff.update(columns(20), &mut shared, &mut Vec::new());
+        assert!((diff.pane_geometry(0).unwrap().scroll_y - 20.9).abs() < 0.01);
+        let _ = diff.update(columns(10), &mut shared, &mut Vec::new());
+        assert_eq!(diff.pane_geometry(0).unwrap().scroll_y, 20.0);
+    }
+
+    #[test]
+    fn changing_wrap_columns_without_a_height_change_still_floors_scroll() {
+        let (mut diff, mut shared) = scrolled_comparison(WrapMode::Char, 59.0);
+        let _ = diff.update(
+            Message::Pane(0, Action::WrapColumns(20)),
+            &mut shared,
+            &mut Vec::new(),
+        );
+        assert_eq!(diff.pane_geometry(0).unwrap().scroll_y, 39.0);
+    }
+
+    #[test]
+    fn a_new_comparison_uses_line_height_with_the_system_font() {
+        use meld_widgets::Metrics;
+
+        let mut shared = Shared::for_test();
+        let diff = FileDiff::embedded(&mut shared);
+        let (font, size) = diff.text_font();
+        assert_eq!(
+            diff.pane_geometry(0).unwrap().line_height,
+            Metrics::new(size).line_height
+        );
+
+        shared.settings = Settings::from_toml_str("line-height = 2.00").unwrap();
+        let diff = FileDiff::embedded(&mut shared);
+        assert_eq!(diff.text_font(), (font, size));
+        for pane in 0..2 {
+            assert_eq!(diff.pane_geometry(pane).unwrap().line_height, size * 2.0);
+        }
+    }
+
     #[test]
     fn names_are_found_where_they_are_defined() {
         let lines = [

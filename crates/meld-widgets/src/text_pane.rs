@@ -73,9 +73,14 @@ impl Metrics {
     /// Metrics for a text size, with a line height of 1.35× rounded to
     /// whole pixels.
     pub fn new(text_size: f32) -> Self {
+        Self::with_line_height(text_size, 1.35)
+    }
+
+    /// Metrics for a line height given as a multiple of the text size.
+    pub fn with_line_height(text_size: f32, multiplier: f32) -> Self {
         Self {
             text_size,
-            line_height: (text_size * 1.35).round().max(1.0),
+            line_height: (text_size * multiplier).round().max(1.0),
         }
     }
 }
@@ -399,6 +404,7 @@ pub struct State<P> {
     drag: Option<Drag>,
     last_cursor_rev: Option<u64>,
     last_size: Option<Size>,
+    last_text_size: Option<f32>,
     /// Wrap columns last asked for with `Action::WrapColumns`.
     reported_columns: Option<usize>,
     /// Where the last up/down move by visual row put the cursor, and the
@@ -1217,6 +1223,7 @@ where
             drag: None,
             last_cursor_rev: None,
             last_size: None,
+            last_text_size: None,
             reported_columns: None,
             goal: None,
             preedit: None,
@@ -1296,6 +1303,10 @@ where
                     state.last_size = Some(size);
                     self.publish(shell, Action::Resized(size));
                 }
+                let zoomed = state
+                    .last_text_size
+                    .replace(self.metrics.text_size)
+                    .is_some_and(|size| size != self.metrics.text_size);
                 if let Some(w) = self
                     .wrap
                     .filter(|w| w.mode() != crate::wrap::WrapMode::None)
@@ -1303,6 +1314,10 @@ where
                 {
                     if w.columns() == cols {
                         state.reported_columns = None;
+                        // Finish the zoom even when it did not change the column count.
+                        if zoomed {
+                            self.publish(shell, Action::WrapColumns(cols));
+                        }
                     } else if state.reported_columns != Some(cols) {
                         state.reported_columns = Some(cols);
                         self.publish(shell, Action::WrapColumns(cols));
@@ -1917,6 +1932,16 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn metrics_round_line_height_and_keep_the_existing_default() {
+        assert_eq!(Metrics::new(15.0).line_height, 20.0);
+        let metrics = Metrics::with_line_height(15.0, 1.50);
+        assert_eq!(metrics.text_size, 15.0);
+        assert_eq!(metrics.line_height, 23.0);
+        assert_eq!(Metrics::with_line_height(15.0, 1.00).line_height, 15.0);
+        assert_eq!(Metrics::with_line_height(128.0, 2.50).line_height, 320.0);
+    }
+
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct TestClipboard {
         standard: Option<String>,
@@ -2064,6 +2089,42 @@ mod tests {
             standard: Some("X\r\nY".into()),
             primary: Some("primary".into()),
             ..TestClipboard::default()
+        }
+    }
+
+    #[test]
+    fn zoom_confirms_unchanged_wrap_columns_once() {
+        let renderer = renderer();
+        let buffer = Buffer::from_text("short");
+        let style = PaneStyle::default();
+        let mut wrap = WrapLayout::new(crate::wrap::WrapMode::Char);
+        wrap.set_columns(1);
+        let mut pane = TextPane::new(&buffer, &style)
+            .show_line_numbers(false)
+            .wrap(&wrap)
+            .on_action(|a| a);
+        let widget: &dyn Widget<Action, iced::Theme, iced::Renderer> = &pane;
+        let mut tree = Tree::new(widget);
+        let bounds = Rectangle::with_size(Size::new(8.0, 100.0));
+        for (size, reports) in [(15.0, 0), (16.0, 1), (16.0, 0)] {
+            pane = pane.metrics(Metrics::new(size));
+            let widget: &mut dyn Widget<Action, iced::Theme, iced::Renderer> = &mut pane;
+            let limits = layout::Limits::new(Size::ZERO, bounds.size());
+            let node = widget.layout(&mut tree, &renderer, &limits);
+            let mut actions = Vec::new();
+            widget.update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(Instant::now())),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard(),
+                &mut Shell::new(&mut actions),
+                &bounds,
+            );
+            actions.retain(|a| matches!(a, Action::WrapColumns(_)));
+            assert_eq!(actions.len(), reports);
+            assert!(actions.iter().all(|a| matches!(a, Action::WrapColumns(1))));
         }
     }
 
