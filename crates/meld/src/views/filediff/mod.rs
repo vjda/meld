@@ -265,6 +265,8 @@ struct Pane {
     hover: Vec<meld_widgets::LineHighlight>,
     /// Visual rows when wrapping lines.
     wrap: WrapLayout,
+    /// Scroll position awaiting the pane's first column report after zoom.
+    zoom_scroll: Option<f32>,
     /// Text hidden by text filters, in the lines around the view.
     dimmed: Vec<InlineHighlight>,
     /// Find matches in the lines around the view.
@@ -296,6 +298,7 @@ impl Pane {
             hover_lines: Vec::new(),
             hover: Vec::new(),
             wrap: WrapLayout::default(),
+            zoom_scroll: None,
             dimmed: Vec::new(),
             matches: Vec::new(),
             decorations_key: None,
@@ -1682,6 +1685,23 @@ mod tests {
             );
         }
         assert!((diff.pane_geometry(0).unwrap().scroll_y - 19.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn width_only_reflow_snaps_fractional_scroll_even_after_zoom_settles() {
+        let (mut diff, mut shared) = scrolled_comparison(WrapMode::Char, 19.5);
+        let columns = |n| Message::Pane(0, Action::WrapColumns(n));
+        assert_eq!(diff.pane_geometry(0).unwrap().line_height, 20.0);
+        let _ = diff.update(columns(20), &mut shared, &mut Vec::new());
+        assert_eq!(diff.pane_geometry(0).unwrap().scroll_y, 19.0);
+
+        // A zoom that still fits 20 columns must not affect a later resize.
+        shared.zoom = 1.0;
+        let _ = diff.settings_changed(&shared);
+        let _ = diff.update(columns(20), &mut shared, &mut Vec::new());
+        assert!((diff.pane_geometry(0).unwrap().scroll_y - 20.9).abs() < 0.01);
+        let _ = diff.update(columns(10), &mut shared, &mut Vec::new());
+        assert_eq!(diff.pane_geometry(0).unwrap().scroll_y, 20.0);
     }
 
     #[test]

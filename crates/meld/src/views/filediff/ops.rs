@@ -49,7 +49,11 @@ impl FileDiff {
                 }
             }
             Action::WrapColumns(columns) => {
-                self.relayout(pane, self.metrics.line_height, |w| w.set_columns(columns));
+                let p = &mut self.panes[pane];
+                let after_zoom = p.zoom_scroll.take() == Some(p.scroll.y);
+                self.relayout(pane, self.metrics.line_height, after_zoom, |w| {
+                    w.set_columns(columns)
+                });
             }
             Action::Focused(true) => {
                 self.focused = Some(pane);
@@ -774,7 +778,12 @@ impl FileDiff {
         let lh = metrics.line_height;
         for pane in 0..self.panes.len() {
             if self.panes[pane].wrap.mode() != mode || self.metrics.line_height != lh {
-                self.relayout(pane, lh, |w| w.set_mode(mode));
+                self.relayout(pane, lh, false, |w| w.set_mode(mode));
+                let p = &mut self.panes[pane];
+                // Line spacing alone does not change how many cells fit a row.
+                p.zoom_scroll = (self.metrics.text_size != metrics.text_size
+                    && p.wrap.is_wrapping())
+                .then_some(p.scroll.y);
             } else {
                 let p = &mut self.panes[pane];
                 p.wrap.update(&p.buffer);
@@ -785,7 +794,13 @@ impl FileDiff {
 
     /// Keeps the line and fraction at the top of the view when wrapping or
     /// line height changes.
-    fn relayout(&mut self, pane: usize, lh: f32, change: impl FnOnce(&mut WrapLayout)) {
+    fn relayout(
+        &mut self,
+        pane: usize,
+        lh: f32,
+        after_zoom: bool,
+        change: impl FnOnce(&mut WrapLayout),
+    ) {
         let old_lh = self.metrics.line_height;
         let height_changed = old_lh != lh;
         let p = &mut self.panes[pane];
@@ -806,9 +821,7 @@ impl FileDiff {
             };
             let max = (p.wrap.content_height(count, lh, OVERSCROLL_LINES) - viewport).max(0.0);
             let y = y.clamp(0.0, max);
-            // A zoom can report new wrap columns after the height change. Don't
-            // discard the fractional anchor on that second layout pass.
-            p.scroll.y = if height_changed || p.scroll.y.fract() != 0.0 {
+            p.scroll.y = if height_changed || after_zoom {
                 y
             } else {
                 y.floor()
