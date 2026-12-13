@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use iced::Task;
 use meld_diff::{Chunk, EditOutcome, SyncpointAction};
 use meld_widgets::{
-    Action, ChunkAction, EditAction, InlineHighlight, LineFlash, Motion, Position as WPos,
+    Action, ChunkAction, EditAction, InlineHighlight, LineFlash, Metrics, Motion, Position as WPos,
     ScrollGeometry, WrapLayout, sync_scroll,
 };
 
@@ -49,7 +49,7 @@ impl FileDiff {
                 }
             }
             Action::WrapColumns(columns) => {
-                self.relayout(pane, |w| w.set_columns(columns));
+                self.relayout(pane, self.metrics.line_height, |w| w.set_columns(columns));
             }
             Action::Focused(true) => {
                 self.focused = Some(pane);
@@ -768,29 +768,36 @@ impl FileDiff {
         }
     }
 
-    /// Brings the wrap layouts up to date with the buffers and the wrap
-    /// setting.
-    pub(super) fn refresh_wraps(&mut self) {
+    /// Brings the wrap layouts up to date before replacing the text metrics.
+    pub(super) fn refresh_wraps(&mut self, metrics: Metrics) {
         let mode = wrap_mode(self.wrap_setting, self.view_options.wrap);
+        let lh = metrics.line_height;
         for pane in 0..self.panes.len() {
-            if self.panes[pane].wrap.mode() != mode {
-                self.relayout(pane, |w| w.set_mode(mode));
+            if self.panes[pane].wrap.mode() != mode || self.metrics.line_height != lh {
+                self.relayout(pane, lh, |w| w.set_mode(mode));
             } else {
                 let p = &mut self.panes[pane];
                 p.wrap.update(&p.buffer);
             }
         }
+        self.metrics = metrics;
     }
 
-    /// Changes the wrap layout of `pane`, keeping the line at the top of
-    /// the view in place.
-    fn relayout(&mut self, pane: usize, change: impl FnOnce(&mut WrapLayout)) {
-        let lh = self.metrics.line_height;
+    /// Keeps the line and fraction at the top of the view when wrapping or
+    /// line height changes.
+    fn relayout(&mut self, pane: usize, lh: f32, change: impl FnOnce(&mut WrapLayout)) {
+        let old_lh = self.metrics.line_height;
+        let height_changed = old_lh != lh;
         let p = &mut self.panes[pane];
         let count = p.buffer.display_line_count();
-        let (line, frac) = p.wrap.line_at_y(p.scroll.y, lh, count);
+        let anchor_count = if height_changed {
+            count + OVERSCROLL_LINES
+        } else {
+            count
+        };
+        let (line, frac) = p.wrap.line_at_y(p.scroll.y, old_lh, anchor_count);
         change(&mut p.wrap);
-        if p.wrap.update(&p.buffer) {
+        if p.wrap.update(&p.buffer) || height_changed {
             let y = p.wrap.y_for_line(line, lh) + frac * p.wrap.line_height(line, lh);
             let viewport = if p.viewport.height > 0.0 {
                 p.viewport.height
@@ -798,7 +805,14 @@ impl FileDiff {
                 600.0
             };
             let max = (p.wrap.content_height(count, lh, OVERSCROLL_LINES) - viewport).max(0.0);
-            p.scroll.y = y.clamp(0.0, max).floor();
+            let y = y.clamp(0.0, max);
+            // A zoom can report new wrap columns after the height change. Don't
+            // discard the fractional anchor on that second layout pass.
+            p.scroll.y = if height_changed || p.scroll.y.fract() != 0.0 {
+                y
+            } else {
+                y.floor()
+            };
             if p.wrap.is_wrapping() {
                 p.scroll.x = 0.0;
             }
@@ -1544,7 +1558,7 @@ impl FileDiff {
             }
             Act::ToggleWrap => {
                 self.view_options.wrap = !self.view_options.wrap;
-                self.refresh_wraps();
+                self.refresh_wraps(self.metrics);
             }
             Act::ToggleReadOnly(pane) => {
                 if let Some(p) = self.panes.get_mut(pane) {

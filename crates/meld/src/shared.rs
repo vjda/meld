@@ -7,6 +7,7 @@ use iced::{Color, Font, Theme};
 use meld_config::{
     ComparisonType, RecentComparison, RecentComparisons, Rgba, SchemeManager, Settings, StyleAttr,
 };
+use meld_widgets::Metrics;
 
 use crate::command::{Alternative, BindingError, Bindings};
 use crate::comparison::Comparison;
@@ -142,6 +143,11 @@ impl Shared {
     pub fn mono_size(&self) -> f32 {
         let pt = self.settings.font(self.system_monospace.as_deref()).size_pt + self.zoom;
         (pt.max(4.0) * 96.0 / 72.0).round()
+    }
+
+    /// The rounded metrics shared by the comparison panes and the font preview.
+    pub fn editor_metrics(&self) -> Metrics {
+        Metrics::with_line_height(self.mono_size(), self.settings.line_height as f32)
     }
 
     /// A color from the current style scheme, by GtkSourceView style name.

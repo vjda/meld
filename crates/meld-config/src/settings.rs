@@ -172,6 +172,10 @@ pub const TIMESTAMP_RESOLUTIONS: [(i32, &str); 5] = [
     (-1, "Ignore timestamp"),
 ];
 
+/// Default editor line height, as a multiple of the text size.
+pub const DEFAULT_LINE_HEIGHT: f64 = 1.35;
+/// Range of the `line-height` multiplier.
+pub const LINE_HEIGHT_RANGE: (f64, f64) = (1.00, 2.50);
 /// Range of `diff-color-opacity`, in percent.
 pub const DIFF_COLOR_OPACITY_RANGE: (i32, i32) = (10, 100);
 /// Range of `ailens-file-row-spacing`.
@@ -220,6 +224,7 @@ pub struct Settings {
     pub highlight_current_line: bool,
     pub use_system_font: bool,
     pub custom_font: String,
+    pub line_height: f64,
     pub show_overview_map: bool,
     pub overview_map_style: OverviewMapStyle,
     pub ignore_blank_lines: bool,
@@ -341,6 +346,7 @@ impl Default for Settings {
             highlight_current_line: false,
             use_system_font: true,
             custom_font: "monospace, 14".to_string(),
+            line_height: DEFAULT_LINE_HEIGHT,
             show_overview_map: true,
             overview_map_style: OverviewMapStyle::Chunkmap,
             ignore_blank_lines: false,
@@ -475,6 +481,12 @@ impl Settings {
 
     /// Clamp ranged keys into their gschema ranges.
     pub fn sanitized(mut self) -> Settings {
+        let (lo, hi) = LINE_HEIGHT_RANGE;
+        self.line_height = if self.line_height.is_finite() {
+            self.line_height.clamp(lo, hi)
+        } else {
+            DEFAULT_LINE_HEIGHT
+        };
         let (lo, hi) = DIFF_COLOR_OPACITY_RANGE;
         self.diff_color_opacity = self.diff_color_opacity.clamp(lo, hi);
         let (lo, hi) = AILENS_FILE_ROW_SPACING_RANGE;
@@ -695,8 +707,8 @@ mod tests {
                 "missing setting {key}"
             );
         }
-        assert_eq!(count, 45);
-        assert_eq!(table.len() - 1 + window.len(), 45);
+        assert_eq!(count, 46);
+        assert_eq!(table.len() - 1 + window.len(), 46);
     }
 
     #[test]
@@ -767,6 +779,36 @@ mod tests {
     }
 
     #[test]
+    fn line_height_is_validated_without_changing_other_settings() {
+        let line_height = |s: &Settings| {
+            let table: toml::Table = toml::from_str(&s.to_toml_string().unwrap()).unwrap();
+            table.get("line-height").and_then(toml::Value::as_float)
+        };
+        assert_eq!(
+            line_height(&Settings::from_toml_str("").unwrap()),
+            Some(1.35)
+        );
+        for (input, expected) in [
+            ("1.00", 1.00),
+            ("1.50", 1.50),
+            ("2.50", 2.50),
+            ("0.99", 1.00),
+            ("2.51", 2.50),
+            ("nan", 1.35),
+            ("inf", 1.35),
+            ("-inf", 1.35),
+            ("'tall'", 1.35),
+        ] {
+            let s = Settings::from_toml_str(&format!(
+                "line-height = {input}\ncustom-font = 'JetBrains Mono Bold 11'"
+            ))
+            .unwrap();
+            assert_eq!(line_height(&s), Some(expected), "input: {input}");
+            assert_eq!(s.custom_font, "JetBrains Mono Bold 11");
+        }
+    }
+
+    #[test]
     fn diff_color_settings() {
         let s = Settings::default();
         assert_eq!(s.diff_colors, DiffColorMode::SchemeChanges);
@@ -797,11 +839,9 @@ mod tests {
     fn save_and_load_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("settings.toml");
-        let mut s = Settings {
-            indent_width: 2,
-            diff_colors: DiffColorMode::Colorblind,
-            ..Default::default()
-        };
+        let mut s = Settings::from_toml_str("line-height = 1.50").unwrap();
+        s.indent_width = 2;
+        s.diff_colors = DiffColorMode::Colorblind;
         s.text_filters[1].active = true;
         s.folder_columns.reverse();
         s.window_state.is_maximized = true;
@@ -810,6 +850,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("indent-width = 2"));
         assert!(text.contains("diff-colors = \"colorblind\""));
+        assert!(text.contains("line-height = 1.5"));
         assert!(text.contains("[[text-filters]]"));
         assert_eq!(Settings::load_from(&path), s);
         assert_eq!(Settings::try_load_from(&path).unwrap(), s);

@@ -154,6 +154,12 @@
           <summary>Custom font</summary>
           <description>The custom font to use, stored as a string and parsed as a Pango font description.</description>
       </key>
+      <key name="line-height" type="d">
+          <range min="1.00" max="2.50"/>
+          <default>1.35</default>
+          <summary>Line Height</summary>
+          <description>Height of editor lines as a multiple of the text size.</description>
+      </key>
 
       <!-- Overview map properties -->
       <key name="show-overview-map" type="b">

@@ -73,9 +73,14 @@ impl Metrics {
     /// Metrics for a text size, with a line height of 1.35× rounded to
     /// whole pixels.
     pub fn new(text_size: f32) -> Self {
+        Self::with_line_height(text_size, 1.35)
+    }
+
+    /// Metrics for a line height given as a multiple of the text size.
+    pub fn with_line_height(text_size: f32, multiplier: f32) -> Self {
         Self {
             text_size,
-            line_height: (text_size * 1.35).round().max(1.0),
+            line_height: (text_size * multiplier).round().max(1.0),
         }
     }
 }
@@ -1916,6 +1921,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_round_line_height_and_keep_the_existing_default() {
+        assert_eq!(Metrics::new(15.0).line_height, 20.0);
+        let metrics = Metrics::with_line_height(15.0, 1.50);
+        assert_eq!(metrics.text_size, 15.0);
+        assert_eq!(metrics.line_height, 23.0);
+        assert_eq!(Metrics::with_line_height(15.0, 1.00).line_height, 15.0);
+        assert_eq!(Metrics::with_line_height(128.0, 2.50).line_height, 320.0);
+    }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct TestClipboard {

@@ -17,6 +17,16 @@
 <terms>
   <title>Editor preferences</title>
   <item>
+    <title>Editor Font</title>
+    <p>In <gui>Preferences</gui>, open <gui>Editor</gui> and find
+       <gui>Editor Font</gui>. Adjust <gui>Line Height</gui> to change the space
+       between lines in file comparisons. This setting applies to system and
+       custom fonts.</p>
+    <p>Enter a multiplier from 1.00 to 2.50, or use the minus and plus buttons
+       to change it by 0.05. Select <gui>Reset</gui> to return to 1.35.
+       The code sample and open comparisons update as you make changes.</p>
+  </item>
+  <item>
     <title>Editor command</title>
     <p>The name of the command to run to open text files in an external editor.
        This may be just the command (e.g., <cmd>gedit</cmd>) in which case the

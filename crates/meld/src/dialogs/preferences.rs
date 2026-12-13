@@ -18,7 +18,7 @@ use iced::widget::{
     text_input, toggler, tooltip,
 };
 use iced::{Background, Border, Element, Length, Task, Theme};
-use meld_config::settings::DIFF_COLOR_OPACITY_RANGE;
+use meld_config::settings::{DEFAULT_LINE_HEIGHT, DIFF_COLOR_OPACITY_RANGE, LINE_HEIGHT_RANGE};
 use meld_config::{
     DiffColorMode, DiffSide, FilterSetting, FolderColumn, FontSpec, MergeFileOrder,
     OverviewMapStyle, Settings, StyleAttr, StyleVariant, TIMESTAMP_RESOLUTIONS, WrapMode,
@@ -62,6 +62,13 @@ const TIMESTAMP_LABELS: [&str; 5] = [
 
 /// Font sizes the size control accepts, in points.
 const FONT_SIZE_RANGE: (f32, f32) = (4.0, 96.0);
+
+const FONT_PREVIEW: &str = r#"fn sample() {
+    // The quick brown fox jumps
+    // over the lazy dog.
+    let glyphs = "Il1 O0 0123456789 {}[]()";
+    assert!(glyphs.contains('I') && glyphs.contains('1'));
+}"#;
 
 /// `ColumnList.available_columns`: folder comparison columns and labels.
 const AVAILABLE_COLUMNS: [(&str, &str); 4] = [
@@ -328,6 +335,9 @@ pub enum Message {
     FontSizeStep(i32),
     FontSizeInput(String),
     FontFamilyInput(String),
+    LineHeightStep(i32),
+    LineHeightInput(String),
+    LineHeightReset,
     /// `diff-color-opacity`, in percent.
     DiffColorOpacity(i32),
     Choose(Choice),
@@ -395,6 +405,7 @@ pub struct Preferences {
     /// Spin button text being typed, until it is a valid value.
     spin_drafts: HashMap<SpinKey, String>,
     font_size_draft: Option<String>,
+    line_height_draft: Option<String>,
     /// The font family being typed; the font string normalises spaces,
     /// so the entry shows this rather than the parsed family.
     font_family_draft: Option<String>,
@@ -418,6 +429,7 @@ impl Preferences {
             selected_filter: [None, None],
             spin_drafts: HashMap::new(),
             font_size_draft: None,
+            line_height_draft: None,
             font_family_draft: None,
         }
     }
@@ -512,6 +524,36 @@ impl Preferences {
                 self.font_family_draft = Some(input);
                 edit_font(settings, |spec| spec.family = family);
                 Outcome::changed(true)
+            }
+            Message::LineHeightInput(input) => {
+                let (lo, hi) = LINE_HEIGHT_RANGE;
+                let parsed = input
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| (lo..=hi).contains(v));
+                self.line_height_draft = Some(input);
+                let Some(value) = parsed else {
+                    return Outcome::changed(false);
+                };
+                let changed = value != settings.line_height;
+                settings.line_height = value;
+                Outcome::changed(changed)
+            }
+            Message::LineHeightStep(_) | Message::LineHeightReset => {
+                self.line_height_draft = None;
+                let value = if let Message::LineHeightStep(direction) = message {
+                    let (lo, hi) = LINE_HEIGHT_RANGE;
+                    // Round only the floating-point noise introduced by the step.
+                    let places = line_height_precision(settings.line_height);
+                    let next = (settings.line_height + f64::from(direction) * 0.05).clamp(lo, hi);
+                    format!("{next:.places$}").parse().unwrap_or(next)
+                } else {
+                    DEFAULT_LINE_HEIGHT
+                };
+                let changed = value != settings.line_height;
+                settings.line_height = value;
+                Outcome::changed(changed)
             }
             Message::DiffColorOpacity(percent) => {
                 let (lo, hi) = DIFF_COLOR_OPACITY_RANGE;
@@ -766,18 +808,50 @@ impl Preferences {
                         .width(260),
                     true,
                 ),
-                container(
-                    text("The quick brown fox jumps over the lazy dog. 0123456789 {}[]()")
-                        .font(shared.mono_font())
-                        .size(shared.mono_size())
-                        .wrapping(text::Wrapping::None),
-                )
-                .padding([10, 14])
-                .width(Length::Fill)
-                .clip(true)
-                .into(),
             ],
         );
+        let line_height = setting_row(
+            tr!("Line Height"),
+            Some(tr!("Space between editor lines")),
+            row![
+                spin_box(
+                    self.line_height_value(s),
+                    Message::LineHeightStep(-1),
+                    Message::LineHeightStep(1),
+                    Message::LineHeightInput,
+                    true,
+                ),
+                button(text(tr!("Reset")).size(14))
+                    .padding([4, 8])
+                    .style(button::secondary)
+                    .on_press(Message::LineHeightReset),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+            true,
+        );
+        let metrics = shared.editor_metrics();
+        let preview = container(
+            scrollable(
+                container(
+                    text(FONT_PREVIEW)
+                        .font(shared.mono_font())
+                        .size(metrics.text_size)
+                        .line_height(text::LineHeight::Absolute(iced::Pixels(
+                            metrics.line_height,
+                        )))
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding([10, 14]),
+            )
+            .direction(scrollable::Direction::Both {
+                vertical: Default::default(),
+                horizontal: Default::default(),
+            })
+            .width(Length::Fill)
+            .height(Length::Shrink),
+        )
+        .max_height(190);
 
         let current_scheme = self.schemes.iter().find(|c| c.id == s.style_scheme);
         let scheme_pick = pick_list(
@@ -887,11 +961,13 @@ impl Preferences {
 
         column![
             group(Some(tr!("Files")), None, vec![default_folder.into()]),
+            group(Some(tr!("Appearance")), None, vec![style_variant]),
             group(
-                Some(tr!("Appearance")),
+                Some(tr!("Editor Font")),
                 None,
-                vec![style_variant, custom_font, syntax, diff_colors]
+                vec![custom_font, line_height, preview.into()]
             ),
+            group(None, None, vec![syntax, diff_colors]),
             group(None, None, vec![wrap]),
             group(
                 None,
@@ -1321,6 +1397,14 @@ impl Preferences {
         column![list, ui::separator(false), toolbar].into()
     }
 
+    fn line_height_value(&self, settings: &Settings) -> String {
+        self.line_height_draft.clone().unwrap_or_else(|| {
+            let value = settings.line_height;
+            let places = line_height_precision(value);
+            format!("{value:.places$}")
+        })
+    }
+
     fn spin_row<'a>(
         &self,
         title: &'a str,
@@ -1381,6 +1465,14 @@ pub fn font_string(spec: &FontSpec) -> String {
     } else {
         format!("{family},{styles} {size}")
     }
+}
+
+/// At least two decimal places, without hiding accepted precision.
+fn line_height_precision(value: f64) -> usize {
+    value
+        .to_string()
+        .split_once('.')
+        .map_or(2, |(_, digits)| digits.len().max(2))
 }
 
 /// A point size without a needless fraction: 11 or 10.5.
@@ -2621,6 +2713,92 @@ mod tests {
     }
 
     #[test]
+    fn line_height_spin_edits_steps_and_resets_without_changing_other_preferences() {
+        let mut shared = Shared::for_test();
+        shared.settings.custom_font = "JetBrains Mono Bold Italic 11".into();
+        let mut prefs = Preferences::new(&shared);
+        let mut expected = shared.settings.clone();
+        let mut apply = |message, changed, line_height| {
+            assert_eq!(prefs.update(message, &mut shared).changed, changed);
+            expected.line_height = line_height;
+            assert_eq!(shared.settings, expected);
+        };
+        apply(Message::LineHeightStep(1), true, 1.40);
+        apply(Message::LineHeightStep(-1), true, 1.35);
+        apply(Message::LineHeightInput("1.50".into()), true, 1.50);
+        for invalid in ["", "0.99", "2.51", "NaN", "inf", "tall"] {
+            apply(Message::LineHeightInput(invalid.into()), false, 1.50);
+        }
+        apply(Message::LineHeightInput("1.00".into()), true, 1.00);
+        apply(Message::LineHeightStep(-1), false, 1.00);
+        apply(Message::LineHeightInput("2.50".into()), true, 2.50);
+        apply(Message::LineHeightStep(1), false, 2.50);
+        apply(Message::LineHeightReset, true, 1.35);
+        apply(Message::LineHeightReset, false, 1.35);
+
+        assert!(
+            prefs
+                .update(Message::Bool(BoolKey::CustomFont, true), &mut shared)
+                .changed
+        );
+        assert!(!shared.settings.use_system_font);
+        assert!(prefs.update(Message::FontSizeStep(1), &mut shared).changed);
+        assert_eq!(shared.settings.custom_font, "JetBrains Mono Bold Italic 12");
+        assert!(
+            prefs
+                .update(Message::LineHeightStep(1), &mut shared)
+                .changed
+        );
+        assert_eq!(shared.settings.line_height, 1.40);
+        assert_eq!(shared.settings.custom_font, "JetBrains Mono Bold Italic 12");
+    }
+
+    #[test]
+    fn line_height_keeps_accepted_precision_after_reopening_and_stepping() {
+        let mut shared = Shared::for_test();
+        let mut prefs = Preferences::new(&shared);
+        assert!(
+            prefs
+                .update(Message::LineHeightInput("1.504".into()), &mut shared)
+                .changed
+        );
+        let saved = shared.settings.to_toml_string().unwrap();
+        shared.settings = Settings::from_toml_str(&saved).unwrap();
+        let initial = shared.settings.line_height;
+
+        let mut prefs = Preferences::new(&shared);
+        let reopened = prefs.line_height_value(&shared.settings);
+        assert!(
+            prefs
+                .update(Message::LineHeightStep(1), &mut shared)
+                .changed
+        );
+        let stepped = shared.settings.line_height;
+        let stepped_display = prefs.line_height_value(&shared.settings);
+        assert!(
+            prefs
+                .update(Message::LineHeightStep(-1), &mut shared)
+                .changed
+        );
+        let restored = shared.settings.line_height;
+        assert!(
+            (initial - 1.504).abs() <= 1e-12
+                && reopened == "1.504"
+                && (stepped - initial - 0.05).abs() <= 1e-12
+                && stepped_display == "1.554"
+                && (restored - initial).abs() <= 1e-12,
+            "initial: {initial}, reopened: {reopened}, stepped: {stepped} ({stepped_display}), restored: {restored}"
+        );
+        assert!(prefs.update(Message::LineHeightReset, &mut shared).changed);
+        assert!(
+            prefs
+                .update(Message::LineHeightStep(1), &mut shared)
+                .changed
+        );
+        assert_eq!(prefs.line_height_value(&shared.settings), "1.40");
+    }
+
+    #[test]
     fn font_strings() {
         assert_eq!(
             font_string(&spec("Fira Code", 11.0, false, false)),
@@ -2744,6 +2922,7 @@ mod tests {
             selected_filter: [None, None],
             spin_drafts: HashMap::new(),
             font_size_draft: None,
+            line_height_draft: None,
             font_family_draft: None,
         };
         let mut settings = Settings::default();
