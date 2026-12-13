@@ -27,28 +27,9 @@ use meld_config::{
 use crate::shared::Shared;
 use crate::ui::{self, icon};
 
-/// Families offered by the font picker; any other installed family can be
-/// typed in.
-const MONOSPACE_FAMILIES: &[&str] = &[
-    "Monospace",
-    "Adwaita Mono",
-    "Cascadia Code",
-    "Consolas",
-    "DejaVu Sans Mono",
-    "Fira Code",
-    "Fira Mono",
-    "Hack",
-    "IBM Plex Mono",
-    "Inconsolata",
-    "Iosevka",
-    "JetBrains Mono",
-    "Liberation Mono",
-    "Menlo",
-    "Noto Sans Mono",
-    "Roboto Mono",
-    "Source Code Pro",
-    "Ubuntu Mono",
-];
+const FONT_FAMILY_INPUT: &str = "prefs-font-family";
+const FONT_FAMILY_LIST: &str = "prefs-font-family-suggestions";
+const FONT_FAMILY_ROW_HEIGHT: f32 = 28.0;
 
 /// The labels of `TIMESTAMP_RESOLUTIONS`, marked for translation.
 #[allow(dead_code)]
@@ -336,6 +317,12 @@ pub enum Message {
     FontSizeStep(i32),
     FontSizeInput(String),
     FontFamilyInput(String),
+    BrowseFontFamilies,
+    CancelFontFamily,
+    StepFontFamilySuggestion(i32),
+    SubmitFontFamily,
+    // Enter from an idle view can follow a queued edit from the same event batch.
+    SubmitOrBrowseFontFamily,
     LineHeightStep(i32),
     LineHeightInput(String),
     LineHeightReset,
@@ -398,6 +385,13 @@ impl<T> std::fmt::Display for Item<T> {
     }
 }
 
+#[derive(Default)]
+struct FontFamilyDraft {
+    query: String,
+    /// Only arrow-key navigation highlights a suggestion for Enter to select.
+    highlighted: Option<usize>,
+}
+
 pub struct Preferences {
     page: Page,
     schemes: Vec<SchemeChoice>,
@@ -407,9 +401,8 @@ pub struct Preferences {
     spin_drafts: HashMap<SpinKey, String>,
     font_size_draft: Option<String>,
     line_height_draft: Option<String>,
-    /// The font family being typed; the font string normalises spaces,
-    /// so the entry shows this rather than the parsed family.
-    font_family_draft: Option<String>,
+    font_family_draft: Option<FontFamilyDraft>,
+    font_families: Vec<String>,
 }
 
 impl Preferences {
@@ -432,22 +425,53 @@ impl Preferences {
             font_size_draft: None,
             line_height_draft: None,
             font_family_draft: None,
+            // Unit tests supply their own catalog instead of loading host fonts.
+            font_families: if cfg!(test) {
+                Vec::new()
+            } else {
+                renderer_font_families()
+            },
         }
+    }
+
+    fn font_family_suggestions(&self) -> impl Iterator<Item = &str> {
+        let query = self
+            .font_family_draft
+            .as_ref()
+            .map_or("", |draft| draft.query.trim())
+            .to_lowercase();
+        self.font_families
+            .iter()
+            .map(String::as_str)
+            .filter(move |name| query.is_empty() || name.to_lowercase().contains(&query))
+    }
+
+    fn change_font_family(&mut self, settings: &mut Settings, family: String) -> Outcome {
+        self.font_family_draft = None;
+        edit_font(settings, |spec| spec.family = family);
+        Outcome::changed(true)
     }
 
     pub fn update(&mut self, message: Message, shared: &mut Shared) -> Outcome {
         let settings = &mut shared.settings;
         match message {
-            Message::Close => Outcome {
-                task: Task::none(),
-                changed: false,
-                close: true,
-            },
+            Message::Close => {
+                self.font_family_draft = None;
+                Outcome {
+                    task: Task::none(),
+                    changed: false,
+                    close: true,
+                }
+            }
             Message::Page(page) => {
+                self.font_family_draft = None;
                 self.page = page;
                 Outcome::changed(false)
             }
             Message::Bool(key, value) => {
+                if key == BoolKey::CustomFont {
+                    self.font_family_draft = None;
+                }
                 key.set(settings, value);
                 Outcome::changed(true)
             }
@@ -520,12 +544,68 @@ impl Preferences {
                     None => Outcome::changed(false),
                 }
             }
-            Message::FontFamilyInput(input) => {
-                let family = input.trim().to_string();
-                self.font_family_draft = Some(input);
-                edit_font(settings, |spec| spec.family = family);
-                Outcome::changed(true)
+            Message::FontFamilyInput(query) if !settings.use_system_font => {
+                self.font_family_draft = Some(FontFamilyDraft {
+                    query,
+                    highlighted: None,
+                });
+                Outcome {
+                    task: scroll_to_font_family(0),
+                    ..Outcome::changed(false)
+                }
             }
+            Message::BrowseFontFamilies | Message::SubmitOrBrowseFontFamily
+                if !settings.use_system_font
+                    && (matches!(message, Message::BrowseFontFamilies)
+                        || self.font_family_draft.is_none()) =>
+            {
+                self.font_family_draft = Some(FontFamilyDraft::default());
+                Outcome {
+                    task: iced::widget::operation::focus(Id::new(FONT_FAMILY_INPUT)),
+                    ..Outcome::changed(false)
+                }
+            }
+            Message::CancelFontFamily => {
+                self.font_family_draft = None;
+                Outcome::changed(false)
+            }
+            Message::StepFontFamilySuggestion(direction) => {
+                let count = self.font_family_suggestions().count();
+                let Some(draft) = self.font_family_draft.as_mut().filter(|_| count > 0) else {
+                    return Outcome::changed(false);
+                };
+                let highlighted = match draft.highlighted {
+                    Some(index) => index
+                        .saturating_add_signed(direction as isize)
+                        .min(count - 1),
+                    None if direction < 0 => count - 1,
+                    None => 0,
+                };
+                draft.highlighted = Some(highlighted);
+                Outcome {
+                    task: scroll_to_font_family(highlighted),
+                    ..Outcome::changed(false)
+                }
+            }
+            Message::SubmitFontFamily | Message::SubmitOrBrowseFontFamily
+                if !settings.use_system_font =>
+            {
+                let Some(draft) = &self.font_family_draft else {
+                    return Outcome::changed(false);
+                };
+                let family = match draft.highlighted {
+                    Some(index) => self.font_family_suggestions().nth(index),
+                    None => Some(draft.query.trim()).filter(|name| !name.is_empty()),
+                };
+                match family.map(str::to_owned) {
+                    Some(family) => self.change_font_family(settings, family),
+                    None => Outcome::changed(false),
+                }
+            }
+            Message::FontFamilyInput(_)
+            | Message::BrowseFontFamilies
+            | Message::SubmitFontFamily
+            | Message::SubmitOrBrowseFontFamily => Outcome::changed(false),
             Message::LineHeightInput(input) => {
                 let (lo, hi) = LINE_HEIGHT_RANGE;
                 let parsed = input
@@ -575,8 +655,13 @@ impl Preferences {
                     Choice::LeftIsLocal(v) => settings.vc_left_is_local = v,
                     Choice::MergeFileOrder(v) => settings.vc_merge_file_order = v,
                     Choice::FontFamily(family) => {
-                        self.font_family_draft = None;
-                        edit_font(settings, |spec| spec.family = family);
+                        if settings.use_system_font
+                            || self.font_family_draft.is_none()
+                            || !self.font_family_suggestions().any(|name| name == family)
+                        {
+                            return Outcome::changed(false);
+                        }
+                        return self.change_font_family(settings, family);
                     }
                     Choice::FontWeight(weight) => {
                         if settings.use_system_font {
@@ -742,6 +827,109 @@ impl Preferences {
             .into()
     }
 
+    fn font_family_row(&self, family: &str) -> Element<'_, Message> {
+        use iced::keyboard::{Event, Key, key::Named};
+
+        let editing = self.font_family_draft.is_some();
+        // Iced can deliver the first edit and arrow keys before rebuilding this row.
+        let draft_active = std::rc::Rc::new(std::cell::Cell::new(editing));
+        let value = self
+            .font_family_draft
+            .as_ref()
+            .map_or(family, |draft| draft.query.as_str());
+        let input = text_input(tr!("Search or enter a name"), value)
+            .id(FONT_FAMILY_INPUT)
+            .on_input({
+                let draft_active = draft_active.clone();
+                move |query| {
+                    draft_active.set(true);
+                    Message::FontFamilyInput(query)
+                }
+            })
+            .on_submit(if editing {
+                Message::SubmitFontFamily
+            } else {
+                Message::SubmitOrBrowseFontFamily
+            })
+            .size(14)
+            .padding([5, 8]);
+        let (action, message) = if editing {
+            (tr!("Cancel"), Message::CancelFontFamily)
+        } else {
+            (tr!("Browse"), Message::BrowseFontFamilies)
+        };
+        let mut control = column![
+            row![
+                input,
+                button(text(action).size(14))
+                    .padding([5, 8])
+                    .style(button::secondary)
+                    .on_press(message),
+            ]
+            .align_y(iced::Center)
+            .spacing(6),
+        ]
+        .spacing(4)
+        .width(260);
+        if let Some(draft) = &self.font_family_draft {
+            let mut suggestions = self.font_family_suggestions().peekable();
+            let empty = suggestions.peek().is_none();
+            let mut list = column![];
+            for (index, family) in suggestions.enumerate() {
+                list = list.push(
+                    button(text(family).size(14).wrapping(text::Wrapping::None))
+                        .width(Length::Fill)
+                        .height(FONT_FAMILY_ROW_HEIGHT)
+                        .padding([4, 8])
+                        .clip(true)
+                        .style(sidebar_button(draft.highlighted == Some(index)))
+                        .on_press(Message::Choose(Choice::FontFamily(family.to_owned()))),
+                );
+            }
+            control = control.push(text(tr!("Monospaced Fonts")).size(12).style(ui::dim_text));
+            control = if empty {
+                control.push(text(tr!("No matching monospaced fonts")).size(13))
+            } else {
+                control.push(
+                    scrollable(list)
+                        .id(FONT_FAMILY_LIST)
+                        .height(FONT_FAMILY_ROW_HEIGHT * 4.0)
+                        .width(Length::Fill),
+                )
+            };
+        }
+        let row = setting_row(
+            tr!("Font Family"),
+            Some(if editing {
+                tr!("Use the arrow keys to browse. Press Enter to apply.")
+            } else {
+                tr!("Browse monospaced fonts or enter a family name")
+            }),
+            control,
+            true,
+        );
+        // Keep the wrapper mounted so typing the first character retains focus.
+        ui::modal::intercept_focused_keyboard(
+            row,
+            Id::new(FONT_FAMILY_INPUT),
+            move |event, shell| {
+                if let Event::KeyPressed { key, modifiers, .. } = event
+                    && draft_active.get()
+                    && modifiers.is_empty()
+                {
+                    let message = match key {
+                        Key::Named(Named::Escape) => Message::CancelFontFamily,
+                        Key::Named(Named::ArrowUp) => Message::StepFontFamilySuggestion(-1),
+                        Key::Named(Named::ArrowDown) => Message::StepFontFamilySuggestion(1),
+                        _ => return,
+                    };
+                    shell.publish(message);
+                    shell.capture_event();
+                }
+            },
+        )
+    }
+
     fn editor_page<'a>(&'a self, shared: &'a Shared) -> Element<'a, Message> {
         let s = &shared.settings;
 
@@ -756,26 +944,6 @@ impl Preferences {
         );
 
         let font = FontSpec::parse(&s.custom_font);
-        let family_value = self
-            .font_family_draft
-            .clone()
-            .unwrap_or_else(|| font.family.clone());
-        let known_family = MONOSPACE_FAMILIES
-            .iter()
-            .find(|f| f.eq_ignore_ascii_case(font.family.trim()))
-            .map(|f| f.to_string());
-        let family_pick = pick_list(
-            MONOSPACE_FAMILIES
-                .iter()
-                .map(|f| f.to_string())
-                .collect::<Vec<_>>(),
-            known_family,
-            |family| Message::Choose(Choice::FontFamily(family)),
-        )
-        .placeholder(tr!("Other"))
-        .text_size(14)
-        .padding([4, 8])
-        .width(190);
         let size_value = self
             .font_size_draft
             .clone()
@@ -788,31 +956,17 @@ impl Preferences {
             BoolKey::CustomFont.get(s),
             |v| Message::Bool(BoolKey::CustomFont, v),
             vec![
+                self.font_family_row(&font.family),
                 setting_row(
-                    tr!("Font"),
-                    Some(tr!("The font used within the editor")),
-                    row![
-                        family_pick,
-                        spin_box(
-                            size_value,
-                            Message::FontSizeStep(-1),
-                            Message::FontSizeStep(1),
-                            Message::FontSizeInput,
-                            true
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Center),
-                    true,
-                ),
-                setting_row(
-                    tr!("Font Family"),
-                    Some(tr!("Any installed font, by name")),
-                    text_input(tr!("Font family"), &family_value)
-                        .on_input(Message::FontFamilyInput)
-                        .size(14)
-                        .padding([5, 8])
-                        .width(260),
+                    tr!("Font Size"),
+                    None,
+                    spin_box(
+                        size_value,
+                        Message::FontSizeStep(-1),
+                        Message::FontSizeStep(1),
+                        Message::FontSizeInput,
+                        true,
+                    ),
                     true,
                 ),
                 choice_row(
@@ -1451,6 +1605,37 @@ impl Preferences {
             enabled,
         )
     }
+}
+
+fn renderer_font_families() -> Vec<String> {
+    let mut font_system = iced::advanced::graphics::text::font_system()
+        .write()
+        .expect("font system lock");
+    monospaced_families(font_system.raw().db().faces().filter_map(|face| {
+        let (name, _) = face.families.first()?;
+        Some((name.as_str(), face.monospaced))
+    }))
+}
+
+fn monospaced_families<'a>(faces: impl IntoIterator<Item = (&'a str, bool)>) -> Vec<String> {
+    let mut families = faces
+        .into_iter()
+        .filter(|(name, monospaced)| *monospaced && !name.trim().is_empty())
+        .map(|(name, _)| name.to_owned())
+        .collect::<Vec<_>>();
+    families.sort_unstable();
+    families.dedup();
+    families
+}
+
+fn scroll_to_font_family(index: usize) -> Task<Message> {
+    iced::widget::operation::scroll_to(
+        Id::new(FONT_FAMILY_LIST),
+        scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(index.saturating_sub(1) as f32 * FONT_FAMILY_ROW_HEIGHT),
+        },
+    )
 }
 
 /// Rewrites `custom-font` after changing its parsed description.
@@ -2882,28 +3067,272 @@ mod tests {
     }
 
     #[test]
+    fn typing_a_font_family_does_not_change_settings() {
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        let mut prefs = Preferences::new(&shared);
+        let expected = shared.settings.clone();
+
+        for draft in ["I", "Iosevka ", "  Écriture Mono  ", ""] {
+            let outcome = prefs.update(Message::FontFamilyInput(draft.into()), &mut shared);
+            assert_eq!(shared.settings, expected, "draft: {draft:?}");
+            assert!(!outcome.changed, "draft: {draft:?}");
+            assert!(!outcome.close);
+        }
+    }
+
+    #[test]
+    fn font_family_messages_do_not_change_settings_in_system_mode() {
+        let mut shared = Shared::for_test();
+        shared.settings.custom_font = "Fira Code Medium Italic 10.625".into();
+        let mut prefs = Preferences::new(&shared);
+        shared.refresh_theme();
+        let expected = shared.settings.clone();
+        let system_font = shared.mono_font();
+        let system_size = shared.mono_size();
+
+        for message in [
+            Message::BrowseFontFamilies,
+            Message::FontFamilyInput("Other Mono".into()),
+            Message::SubmitFontFamily,
+            Message::Choose(Choice::FontFamily("Fira Mono".into())),
+        ] {
+            let outcome = prefs.update(message, &mut shared);
+            assert_eq!(shared.settings, expected);
+            assert!(!outcome.changed);
+            assert!(!outcome.close);
+            shared.refresh_theme();
+            assert_eq!(shared.mono_font(), system_font);
+            assert_eq!(shared.mono_size(), system_size);
+        }
+    }
+
+    #[test]
+    fn font_families_are_monospaced_sorted_and_unique() {
+        assert_eq!(
+            monospaced_families([
+                ("Écriture Mono", true),
+                ("Proportional Sans", false),
+                ("Code Mono", true),
+                ("Code Mono", true),
+                ("Code Mono", false),
+            ]),
+            ["Code Mono", "Écriture Mono"]
+        );
+    }
+
+    #[test]
+    fn first_edit_down_and_enter_in_one_batch_select_the_suggested_family() {
+        use iced::advanced::layout::{Layout, Limits};
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::{Tree, operation::focusable};
+        use iced::advanced::{Shell, clipboard, mouse};
+        use iced::keyboard::{self, Key, key::Named};
+        use iced::{Font, Pixels, Rectangle, Renderer, Size};
+
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        shared.settings.custom_font = "Fira Code Medium Italic 10.625".into();
+        let mut prefs = Preferences::new(&shared);
+        prefs.font_families = vec!["Fira Code".into()];
+        let renderer = iced::futures::executor::block_on(<Renderer as Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer");
+        let mut messages = Vec::new();
+        {
+            let size = Size::new(700.0, 250.0);
+            let mut row = prefs.font_family_row("Fira Code");
+            let widget = row.as_widget_mut();
+            let mut tree = Tree::new(&*widget);
+            let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            let layout = Layout::new(&node);
+            widget.operate(
+                &mut tree,
+                layout,
+                &renderer,
+                &mut focusable::focus(Id::new(FONT_FAMILY_INPUT)),
+            );
+            for key in [Named::Backspace, Named::ArrowDown, Named::Enter] {
+                let event = keyboard::Event::KeyPressed {
+                    key: Key::Named(key),
+                    modified_key: Key::Named(key),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                };
+                widget.update(
+                    &mut tree,
+                    &iced::Event::Keyboard(event),
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+            }
+        }
+        let changes: Vec<_> = messages
+            .into_iter()
+            .map(|message| prefs.update(message, &mut shared).changed)
+            .collect();
+        assert_eq!(
+            shared.settings.custom_font,
+            "Fira Code Medium Italic 10.625"
+        );
+        assert_eq!(changes, [false, false, true]);
+        assert!(prefs.font_family_draft.is_none());
+    }
+
+    #[test]
+    fn suggestions_browse_and_filter_without_saving_then_apply_the_canonical_name() {
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        shared.settings.custom_font = "Fira Code Medium Italic 10.625".into();
+        let mut prefs = Preferences::new(&shared);
+        prefs.font_families = vec!["Code Mono".into(), "Écriture Mono Bold".into()];
+        let mut expected = shared.settings.clone();
+
+        for (message, visible) in [
+            (
+                Message::BrowseFontFamilies,
+                vec!["Code Mono", "Écriture Mono Bold"],
+            ),
+            (
+                Message::FontFamilyInput("CRITURE M".into()),
+                vec!["Écriture Mono Bold"],
+            ),
+            (Message::FontFamilyInput("not listed".into()), vec![]),
+            (
+                Message::FontFamilyInput("  écriture mono ".into()),
+                vec!["Écriture Mono Bold"],
+            ),
+        ] {
+            let outcome = prefs.update(message, &mut shared);
+            assert_eq!(prefs.font_family_suggestions().collect::<Vec<_>>(), visible);
+            assert!(!outcome.changed);
+            assert!(!outcome.close);
+            assert_eq!(shared.settings, expected);
+        }
+
+        let outcome = prefs.update(Message::StepFontFamilySuggestion(1), &mut shared);
+        assert!(!outcome.changed);
+        assert_eq!(shared.settings, expected);
+        let outcome = prefs.update(Message::SubmitFontFamily, &mut shared);
+        assert!(outcome.changed);
+        assert!(!outcome.close);
+        expected.custom_font = "Écriture Mono Bold, Medium Italic 10.625".into();
+        assert_eq!(shared.settings, expected);
+        shared.refresh_theme();
+        assert_eq!(
+            shared.mono_font().family,
+            iced::font::Family::Name("Écriture Mono Bold")
+        );
+        assert_eq!(shared.mono_font().style, iced::font::Style::Italic);
+        assert_eq!(shared.mono_font().weight, iced::font::Weight::Medium);
+    }
+
+    #[test]
+    fn manual_font_confirmation_accepts_nonblank_names_even_with_suggestions() {
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        let mut prefs = Preferences::new(&shared);
+        prefs.font_families = vec!["Écriture Mono Bold".into()];
+        let mut expected = shared.settings.clone();
+
+        for (draft, saved) in [
+            ("   ", None),
+            ("  文字 Mono 2 ", Some("文字 Mono 2 14")),
+            ("écriture mono", Some("écriture mono 14")),
+        ] {
+            let outcome = prefs.update(Message::FontFamilyInput(draft.into()), &mut shared);
+            assert!(!outcome.changed);
+            assert_eq!(shared.settings, expected);
+            let outcome = prefs.update(Message::SubmitFontFamily, &mut shared);
+            assert_eq!(outcome.changed, saved.is_some());
+            assert!(!outcome.close);
+            if let Some(saved) = saved {
+                expected.custom_font = saved.into();
+            }
+            assert_eq!(shared.settings, expected);
+        }
+    }
+
+    #[test]
+    fn closing_or_canceling_font_family_edit_rejects_late_confirmation() {
+        let mut shared = Shared::for_test();
+        shared.settings.use_system_font = false;
+        let mut prefs = Preferences::new(&shared);
+        prefs.font_families = vec!["Code Mono".into()];
+        let expected = shared.settings.clone();
+
+        for cancel in [Message::CancelFontFamily, Message::Close] {
+            let closing = matches!(cancel, Message::Close);
+            prefs.update(Message::FontFamilyInput("Code".into()), &mut shared);
+            prefs.update(Message::StepFontFamilySuggestion(1), &mut shared);
+            let outcome = prefs.update(cancel, &mut shared);
+            assert!(!outcome.changed);
+            assert_eq!(outcome.close, closing);
+            for late in [
+                Message::SubmitFontFamily,
+                Message::Choose(Choice::FontFamily("Code Mono".into())),
+            ] {
+                let outcome = prefs.update(late, &mut shared);
+                assert!(!outcome.changed);
+                assert!(!outcome.close);
+                assert_eq!(shared.settings, expected);
+            }
+        }
+    }
+
+    #[test]
     fn font_family_and_size_edits_keep_the_custom_weight() {
         let mut shared = Shared::for_test();
         shared.settings.use_system_font = false;
         shared.settings.custom_font = "Fira Code Medium Italic 10.625".into();
         let mut prefs = Preferences::new(&shared);
+        prefs.font_families = vec!["Hack".into()];
+        assert!(
+            !prefs
+                .update(Message::FontFamilyInput("Foo Light".into()), &mut shared)
+                .changed
+        );
 
-        for (message, description) in [
+        for (message, changed, description) in [
             (
-                Message::FontFamilyInput("Foo Light".into()),
+                Message::SubmitFontFamily,
+                true,
                 "Foo Light, Medium Italic 10.625",
             ),
             (
                 Message::FontSizeInput("12.125".into()),
+                true,
                 "Foo Light, Medium Italic 12.125",
             ),
-            (Message::FontSizeStep(1), "Foo Light, Medium Italic 13.125"),
+            (
+                Message::FontSizeStep(1),
+                true,
+                "Foo Light, Medium Italic 13.125",
+            ),
+            (
+                Message::BrowseFontFamilies,
+                false,
+                "Foo Light, Medium Italic 13.125",
+            ),
             (
                 Message::Choose(Choice::FontFamily("Hack".into())),
+                true,
                 "Hack Medium Italic 13.125",
             ),
         ] {
-            assert!(prefs.update(message, &mut shared).changed);
+            assert_eq!(prefs.update(message, &mut shared).changed, changed);
             assert_eq!(shared.settings.custom_font, description);
             shared.refresh_theme();
             assert_eq!(shared.mono_font().weight, iced::font::Weight::Medium);
@@ -3037,6 +3466,7 @@ mod tests {
             font_size_draft: None,
             line_height_draft: None,
             font_family_draft: None,
+            font_families: Vec::new(),
         };
         let mut settings = Settings::default();
         let defaults = settings.text_filters.clone();

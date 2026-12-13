@@ -1,7 +1,7 @@
 //! Modal dialogs drawn over the window content.
 
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::widget::{Id, Operation, Tree, operation};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::widget::{center, container, mouse_area, opaque, stack};
 use iced::{Color, Element, Event, Length, Rectangle, Size, Theme, Vector, keyboard};
@@ -43,7 +43,19 @@ pub fn intercept_keyboard<'a, M: 'a>(
 ) -> Element<'a, M> {
     Element::new(InputLayer {
         content,
-        input: Input::Intercept(Box::new(f)),
+        input: Input::Intercept(None, Box::new(f)),
+    })
+}
+
+/// Intercept keyboard events only while the widget with `target` has focus.
+pub fn intercept_focused_keyboard<'a, M: 'a>(
+    content: Element<'a, M>,
+    target: Id,
+    f: impl Fn(&keyboard::Event, &mut Shell<'_, M>) + 'a,
+) -> Element<'a, M> {
+    Element::new(InputLayer {
+        content,
+        input: Input::Intercept(Some(target), Box::new(f)),
     })
 }
 
@@ -51,7 +63,7 @@ type Intercept<'a, M> = Box<dyn Fn(&keyboard::Event, &mut Shell<'_, M>) + 'a>;
 
 enum Input<'a, M> {
     Inert,
-    Intercept(Intercept<'a, M>),
+    Intercept(Option<Id>, Intercept<'a, M>),
 }
 
 struct InputLayer<'a, M, T, R> {
@@ -131,10 +143,21 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for InputLayer<'_, M, T, R> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        let Input::Intercept(intercept) = &self.input else {
+        let Input::Intercept(target, intercept) = &self.input else {
             return;
         };
-        if let Event::Keyboard(event) = event {
+        if let Event::Keyboard(event) = event
+            && target.as_ref().is_none_or(|target| {
+                let mut focused = operation::focusable::is_focused(target.clone());
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut operation::black_box(&mut focused),
+                );
+                matches!(focused.finish(), operation::Outcome::Some(true))
+            })
+        {
             intercept(event, shell);
             if shell.is_event_captured() {
                 return;

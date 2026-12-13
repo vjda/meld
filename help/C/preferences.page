@@ -25,7 +25,15 @@
     <p>Enter a multiplier from 1.00 to 2.50, or use the minus and plus buttons
        to change it by 0.05. Select <gui>Reset</gui> to return to 1.35.
        The code sample and open comparisons update as you make changes.</p>
-    <p>Turn on <gui>Use Custom Font</gui> to set <gui>Font Weight</gui>.
+    <p>Turn on <gui>Use Custom Font</gui> to change the font family, size,
+       or weight.</p>
+    <p>In <gui>Font Family</gui>, select <gui>Browse</gui> to see monospaced
+       fonts. Type a name to filter the list. Select a suggestion, or use the
+       arrow keys to highlight one and press <key>Enter</key>.</p>
+    <p>To apply a name without selecting a suggestion, type the full name and
+       press <key>Enter</key>. Select <gui>Cancel</gui> to discard the search.
+       Changing the family keeps the font size, weight, and italic style.</p>
+    <p>Use <gui>Font Weight</gui> to set the weight.
        Choose Light, Regular, Medium, Semibold, or Bold.
        This setting changes the code sample and open file comparisons.
        It does not change the system font.</p>
