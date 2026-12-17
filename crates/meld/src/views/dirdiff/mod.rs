@@ -59,7 +59,6 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const FOLDER_GLYPH: &str = "🗀";
 const FILE_GLYPH: &str = "🗎";
 const ERROR_GLYPH: &str = "⚠";
-const MARK_GLYPH: &str = "☑";
 
 /// The optional columns of `folder-columns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,9 +199,6 @@ pub enum Message {
     Modifiers(Modifiers),
     Scrolled(scrollable::Viewport),
     Compare,
-    CompareSubfolders,
-    Mark,
-    CompareMarked,
     /// Exclude the selected rows from this comparison (S1).
     Exclude,
     Copy(isize),
@@ -330,7 +326,6 @@ pub struct DirDiff {
     row_height: f32,
     text_size: f32,
     last_click: Option<(usize, NodeId, Instant)>,
-    marked: Option<(NodeId, usize)>,
     restore: Option<Restore>,
     last_folder: Option<PathBuf>,
     search: Option<TreeSearch>,
@@ -445,7 +440,6 @@ impl DirDiff {
             row_height: 24.0,
             text_size: 13.0,
             last_click: None,
-            marked: None,
             restore: None,
             last_folder: None,
             search: None,
@@ -711,7 +705,7 @@ impl DirDiff {
         self.banners = Banners::default();
         self.issues = ScanIssues::default();
         self.ops.clear();
-        self.marked = None;
+        self.last_click = None;
         self.model_gen += 1;
         let pane = self.sel.pane.min(self.panes() - 1);
         self.sel = Selection::default();
@@ -1107,6 +1101,7 @@ impl DirDiff {
             Nav::PaneLeft | Nav::PaneRight => {
                 let target = self.sel.pane as isize + if nav == Nav::PaneRight { 1 } else { -1 };
                 if (0..self.panes() as isize).contains(&target) {
+                    self.sel.partner = None;
                     self.sel.pane = target as usize;
                 }
                 return Task::none();
@@ -1140,6 +1135,7 @@ impl DirDiff {
 
     fn change_focus_pane(&mut self, delta: isize) {
         let n = self.panes() as isize;
+        self.sel.partner = None;
         self.sel.pane = ((self.sel.pane as isize + delta).rem_euclid(n)) as usize;
     }
 
@@ -1201,19 +1197,83 @@ impl DirDiff {
         }
     }
 
-    fn selected_subfolder(&self) -> Option<NodeId> {
-        // Archive folders are tied to this tab's lifetime.
-        if self.panes() != 2 || self.archives.iter().any(Option::is_some) || self.sel.len() != 1 {
+    fn comparable_row(&self, id: NodeId) -> Option<&Row> {
+        let row = self.tree.row(id)?;
+        let panes = &row.status.panes;
+        if panes.iter().any(|p| p.state == State::Error) {
             return None;
         }
-        let id = *self.selected().first()?;
-        if Some(id) == self.tree.root() {
-            return None;
+        if panes.iter().any(|p| p.is_dir) {
+            // Archive folders are tied to this tab's lifetime.
+            return (matches!(self.panes(), 2 | 3)
+                && self.archives.iter().all(Option::is_none)
+                && self.sel.len() == 1
+                && Some(id) != self.tree.root()
+                && panes.len() == self.panes()
+                && panes.iter().all(|p| p.exists && p.is_dir))
+            .then_some(row);
         }
-        let [left, right] = self.tree.row(id)?.status.panes.as_slice() else {
-            return None;
+        panes.iter().any(|p| p.exists).then_some(row)
+    }
+
+    fn paired_files(&self) -> Option<[&PathBuf; 2]> {
+        let (other, id) = self.sel.partner?;
+        let file = |pane: usize, id| {
+            let row = self.tree.row(id)?;
+            let status = row.status.panes.get(pane)?;
+            if !status.exists || status.is_dir || status.state == State::Error {
+                return None;
+            }
+            row.path(pane)
         };
-        (left.exists && left.is_dir && right.exists && right.is_dir).then_some(id)
+        let first = file(other, id)?;
+        let second = file(self.sel.pane, self.sel.cursor?)?;
+        Some(if other < self.sel.pane {
+            [first, second]
+        } else {
+            [second, first]
+        })
+    }
+
+    fn can_compare(&self) -> bool {
+        if self.sel.partner.is_some() {
+            self.paired_files().is_some()
+        } else {
+            self.selected()
+                .into_iter()
+                .any(|id| self.comparable_row(id).is_some())
+        }
+    }
+
+    fn compare_selected(&self, events: &mut Vec<Event>) {
+        // Recheck the paths at dispatch, not while rendering menus.
+        if self.sel.partner.is_some() {
+            if let Some(paths) = self.paired_files()
+                && paths.iter().all(|path| path.is_file())
+                && let Ok(comparison) =
+                    Comparison::from_paths(paths.map(|path| Some(path.clone())).into(), false)
+            {
+                events.push(Event::Open(comparison));
+            }
+            return;
+        }
+        for id in self.selected() {
+            if let Some(row) = self.comparable_row(id)
+                && row.status.panes.iter().enumerate().all(|(pane, status)| {
+                    !status.exists
+                        || row.path(pane).is_some_and(|path| {
+                            if status.is_dir {
+                                path.is_dir()
+                            } else {
+                                path.is_file()
+                            }
+                        })
+                })
+                && let Some(comparison) = self.comparison_for(id)
+            {
+                events.push(Event::Open(comparison));
+            }
+        }
     }
 
     /// `on_treeview_row_activated()`: files are compared, folders expand
@@ -1238,28 +1298,6 @@ impl DirDiff {
         } else if let Some(comparison) = self.comparison_for(id) {
             events.push(Event::Open(comparison));
         }
-    }
-
-    fn compare_marked(&self) -> Option<Comparison> {
-        let (marked, marked_pane) = self.marked?;
-        let pane = self.sel.pane;
-        if pane == marked_pane {
-            return None;
-        }
-        let selected = *self.selected().first()?;
-        let marked_path = self.tree.row(marked)?.path(marked_pane)?.clone();
-        let selected_path = self.tree.row(selected)?.path(pane)?.clone();
-        let ordered = if pane < marked_pane {
-            [selected_path, marked_path]
-        } else {
-            [marked_path, selected_path]
-        };
-        let paths = ordered
-            .into_iter()
-            .filter(|p| p.exists())
-            .map(Some)
-            .collect();
-        Comparison::from_paths(paths, false).ok()
     }
 
     // --- File operations --------------------------------------------------
@@ -1387,9 +1425,6 @@ impl DirDiff {
                     let ancestors: Vec<NodeId> =
                         self.tree.with_ancestors(node).into_iter().skip(1).collect();
                     self.tree.remove(node);
-                    if self.marked.is_some_and(|(m, _)| self.tree.get(m).is_none()) {
-                        self.marked = None;
-                    }
                     self.refresh_visible();
                     tasks.push(self.refresh_rows(ancestors));
                 }
@@ -1575,35 +1610,34 @@ impl DirDiff {
             Message::RowPressed(pane, id) => {
                 self.popup = None;
                 self.search = None;
-                if pane != self.sel.pane {
-                    self.sel.clear();
-                    self.sel.pane = pane;
-                }
-                let plain = !self.modifiers.command() && !self.modifiers.shift();
+                let Some(index) = self.visible_ids.iter().position(|&r| r == id) else {
+                    return Task::none();
+                };
+                let command = self.modifiers.command();
+                let shift = self.modifiers.shift();
+                let plain = !command && !shift;
                 let double = plain
                     && self.last_click.is_some_and(|(p, r, t)| {
                         p == pane && r == id && t.elapsed() < DOUBLE_CLICK
                     });
                 if double {
                     self.last_click = None;
-                    self.sel.set(id);
+                    self.sel.select_cell(pane, id, false);
                     self.activate(id, pane, events);
                 } else {
-                    if let Some(index) = self.visible_ids.iter().position(|&r| r == id) {
-                        self.sel.click(
-                            &self.visible_ids,
-                            index,
-                            self.modifiers.command(),
-                            self.modifiers.shift(),
-                        );
+                    if pane != self.sel.pane {
+                        let pair = command && !shift && self.sel.cursor != self.tree.root();
+                        self.sel.select_cell(pane, id, pair);
+                    } else {
+                        self.sel.click(&self.visible_ids, index, command, shift);
                     }
-                    self.last_click = Some((pane, id, Instant::now()));
+                    self.last_click = plain.then(|| (pane, id, Instant::now()));
                 }
             }
             Message::RowRightPressed(pane, id) => {
-                if pane != self.sel.pane || !self.sel.is_selected(id) {
-                    self.sel.pane = pane;
-                    self.sel.set(id);
+                let selected = self.sel.is_selected(pane, id);
+                if pane != self.sel.pane || !selected {
+                    self.sel.select_cell(pane, id, selected);
                 }
                 self.search = None;
                 self.context_pending = true;
@@ -1633,34 +1667,7 @@ impl DirDiff {
             }
             Message::Compare => {
                 self.popup = None;
-                for id in self.selected() {
-                    if let Some(comparison) = self.comparison_for(id) {
-                        events.push(Event::Open(comparison));
-                    }
-                }
-            }
-            Message::CompareSubfolders => {
-                self.popup = None;
-                // Recheck the paths: the scan may no longer match the filesystem.
-                if let Some(id) = self.selected_subfolder()
-                    && let Some(comparison) = self.comparison_for(id)
-                    && matches!(&comparison, Comparison::Folders { paths, .. }
-                        if paths.iter().all(|path| path.is_dir()))
-                {
-                    events.push(Event::Open(comparison));
-                }
-            }
-            Message::Mark => {
-                self.popup = None;
-                if let Some(&id) = self.selected().first() {
-                    self.marked = Some((id, self.sel.pane));
-                }
-            }
-            Message::CompareMarked => {
-                self.popup = None;
-                if let Some(comparison) = self.compare_marked() {
-                    events.push(Event::Open(comparison));
-                }
+                self.compare_selected(events);
             }
             Message::Exclude => {
                 if self.has_pending_file_operations() {
@@ -1802,9 +1809,7 @@ impl DirDiff {
                 }
                 EntryKey::Activate => {
                     self.search = None;
-                    if let Some(cursor) = self.sel.cursor {
-                        self.activate(cursor, self.sel.pane, events);
-                    }
+                    self.compare_selected(events);
                 }
             },
             Message::SearchTick => {
@@ -1946,12 +1951,7 @@ impl DirDiff {
                     self.update(Message::Stop, shared, events)
                 }
             }
-            Command::Activate => {
-                if let Some(cursor) = self.sel.cursor {
-                    self.activate(cursor, self.sel.pane, events);
-                }
-                Task::none()
-            }
+            Command::Activate => self.update(Message::Compare, shared, events),
             Command::PushLeft => self.update(Message::Copy(-1), shared, events),
             Command::PushRight => self.update(Message::Copy(1), shared, events),
             Command::Delete => self.update(Message::Delete, shared, events),
@@ -2029,8 +2029,8 @@ impl DirDiff {
             "⇔",
             shared
                 .shortcuts
-                .tip(tr!("Compare selected"), "folder-compare"),
-            (!self.sel.is_empty()).then_some(Message::Compare),
+                .tip(tr!("Compare Selected"), "folder-compare"),
+            self.can_compare().then_some(Message::Compare),
         ));
         r = r.push(ui::tool_button(
             icon::LEFT,
@@ -2088,7 +2088,6 @@ impl DirDiff {
         };
         let valid = self.selection_valid();
         let has_selection = !self.sel.is_empty();
-        let pane = self.sel.pane;
         let n = self.panes();
         let single_folder = self.sel.len() == 1
             && self
@@ -2097,20 +2096,9 @@ impl DirDiff {
                 .is_some_and(|&id| self.tree.has_children(id));
         let mut items = vec![
             item(
-                tr!("Compare Selected Files"),
+                tr!("Compare Selected"),
                 Some("folder-compare"),
-                has_selection.then_some(Message::Compare),
-            ),
-            item(
-                tr!("Mark Selected File"),
-                None,
-                has_selection.then_some(Message::Mark),
-            ),
-            item(
-                tr!("Compare with Marked File"),
-                None,
-                (has_selection && self.marked.is_some_and(|(_, p)| p != pane))
-                    .then_some(Message::CompareMarked),
+                self.can_compare().then_some(Message::Compare),
             ),
             menu::Item::Separator,
             item(
@@ -2160,12 +2148,6 @@ impl DirDiff {
                 None,
                 (count > 0 && !self.has_pending_file_operations()).then_some(Message::Exclude),
             ));
-        }
-        if !full && self.selected_subfolder().is_some() {
-            items.insert(
-                1,
-                menu::Item::action(tr!("Compare Subfolders"), None, Message::CompareSubfolders),
-            );
         }
         if full {
             items.extend([
@@ -2739,8 +2721,9 @@ impl DirDiff {
         let id = visible.id;
         let node = self.tree.node(id);
         let size = self.text_size;
-        let selected = pane == self.sel.pane && self.sel.is_selected(id);
-        let cursor_elsewhere = pane != self.sel.pane && self.sel.cursor == Some(id);
+        let selected = self.sel.is_selected(pane, id);
+        let cursor_elsewhere =
+            self.sel.partner.is_none() && pane != self.sel.pane && self.sel.cursor == Some(id);
 
         let expander: Element<'a, Message> = if self.tree.has_children(id) {
             mouse_area(
@@ -2778,9 +2761,7 @@ impl DirDiff {
                 if node.scanning {
                     name = tr!("{} (scanning…)", name);
                 }
-                let glyph = if self.marked == Some((id, pane)) {
-                    Some(MARK_GLYPH)
-                } else if row.is_dir || pane_status.is_dir {
+                let glyph = if row.is_dir || pane_status.is_dir {
                     Some(FOLDER_GLYPH)
                 } else if pane_status.exists {
                     Some(FILE_GLYPH)
@@ -3203,7 +3184,6 @@ mod tests {
             row_height: 24.0,
             text_size: 13.0,
             last_click: None,
-            marked: None,
             restore: None,
             last_folder: None,
             search: None,
@@ -3217,9 +3197,9 @@ mod tests {
         (tab, root, child)
     }
 
-    fn subfolder_action(items: Vec<menu::Item<Message>>) -> Option<Message> {
+    fn compare_action(items: Vec<menu::Item<Message>>) -> Option<Message> {
         items.into_iter().find_map(|item| match item {
-            menu::Item::Action { label, message, .. } if label == tr!("Compare Subfolders") => {
+            menu::Item::Action { label, message, .. } if label == tr!("Compare Selected") => {
                 message
             }
             _ => None,
@@ -3227,7 +3207,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_subfolders_opens_an_ordered_pair_from_either_pane() {
+    fn compare_selected_opens_an_ordered_folder_pair_from_either_pane() {
         let dir = tempfile::tempdir().unwrap();
         let roots = vec![dir.path().join("left"), dir.path().join("right")];
         let paths: Vec<_> = roots.iter().map(|root| root.join("file")).collect();
@@ -3237,7 +3217,7 @@ mod tests {
         let (mut tab, root, child) = folder_fixture(roots);
         let mut shared = Shared::for_test();
         let original = tab.tooltip();
-        assert!(subfolder_action(tab.menu_items(&shared)).is_none());
+        assert!(compare_action(tab.menu_items(&shared)).is_some());
         for pane in [0, 1] {
             tab.sel.set(root);
             let mut events = Vec::new();
@@ -3249,8 +3229,8 @@ mod tests {
             let point = Point::ORIGIN;
             let _ = tab.update(Message::ContextMenu(point), &mut shared, &mut events);
             assert_eq!(tab.popup, Some(Popup::Context(point)));
-            let action = subfolder_action(tab.action_items(false, &shared.shortcuts))
-                .expect("a paired subfolder row offers Compare Subfolders");
+            let action = compare_action(tab.action_items(false, &shared.shortcuts))
+                .expect("a paired subfolder row offers Compare Selected");
             let _ = tab.update(action, &mut shared, &mut events);
             assert!(
                 matches!(events.as_slice(), [Event::Open(Comparison::Folders {
@@ -3264,29 +3244,51 @@ mod tests {
     }
 
     #[test]
-    fn compare_subfolders_requires_a_single_paired_subfolder_row() {
+    fn compare_selected_and_enter_open_three_subfolders_in_pane_order() {
         let dir = tempfile::tempdir().unwrap();
-        let roots: Vec<_> = ["left", "right", "third"]
-            .into_iter()
-            .map(|name| dir.path().join(name))
-            .collect();
+        let roots = ["left", "middle", "right"].map(|name| dir.path().join(name));
+        let paths = roots.each_ref().map(|root| root.join("subfolder"));
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let mut shared = Shared::for_test();
+        let (mut tab, _) = DirDiff::new(roots.into(), Vec::new(), false, &mut shared);
+        finish_scan(&mut tab);
+        let child = row_of(&tab, &["subfolder"]);
+        let mut events = Vec::new();
+        let _ = tab.update(Message::RowPressed(2, child), &mut shared, &mut events);
+        let action = compare_action(tab.menu_items(&shared)).expect("three matching subfolders");
+        let _ = tab.update(action, &mut shared, &mut events);
+        assert_eq!(events.len(), 1);
+        let _ = tab.command(Command::Activate, &mut shared, &mut events);
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert!(
+                matches!(event, Event::Open(Comparison::Folders { paths: opened, .. })
+                if opened == paths)
+            );
+        }
+    }
+
+    #[test]
+    fn compare_selected_requires_a_single_paired_subfolder_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
         for root in &roots {
             std::fs::create_dir_all(root.join("file")).unwrap();
         }
         let mut shared = Shared::for_test();
-        for panes in [1, 3] {
-            let (tab, _, _) = folder_fixture(roots[..panes].to_vec());
-            assert!(subfolder_action(tab.action_items(false, &shared.shortcuts)).is_none());
-        }
-        let (mut tab, root, child) = folder_fixture(roots[..2].to_vec());
-        let action = subfolder_action(tab.action_items(false, &shared.shortcuts))
-            .expect("a paired subfolder row offers Compare Subfolders");
+        let (tab, _, _) = folder_fixture(roots[..1].to_vec());
+        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_none());
+        let (mut tab, root, child) = folder_fixture(roots.clone());
+        let action = compare_action(tab.action_items(false, &shared.shortcuts))
+            .expect("a paired subfolder row offers Compare Selected");
         let mut events = Vec::new();
         tab.sel.set(root);
-        assert!(subfolder_action(tab.action_items(false, &shared.shortcuts)).is_none());
+        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_none());
         let _ = tab.update(action.clone(), &mut shared, &mut events);
         tab.sel.select_all(&tab.visible_ids);
-        assert!(subfolder_action(tab.action_items(false, &shared.shortcuts)).is_none());
+        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_none());
         let _ = tab.update(action.clone(), &mut shared, &mut events);
         tab.sel.set(child);
 
@@ -3296,21 +3298,21 @@ mod tests {
         let _ = tab.update(action.clone(), &mut shared, &mut events);
         let paths = &tab.tree.row(child).unwrap().paths;
         tab.tree.set_status(child, tab.comparison.row_status(paths));
-        assert!(subfolder_action(tab.action_items(false, &shared.shortcuts)).is_none());
+        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_none());
         let _ = tab.update(action.clone(), &mut shared, &mut events);
 
         // A file in the right pane must not become a folder comparison.
         std::fs::write(right, "contents").unwrap();
         let paths = &tab.tree.row(child).unwrap().paths;
         tab.tree.set_status(child, tab.comparison.row_status(paths));
-        assert!(subfolder_action(tab.action_items(false, &shared.shortcuts)).is_none());
+        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_none());
         let _ = tab.update(action, &mut shared, &mut events);
         assert!(events.is_empty());
         assert_eq!(tab.selected(), [child]);
     }
 
     #[test]
-    fn compare_subfolders_preserves_context_file_comparison() {
+    fn compare_selected_preserves_context_file_comparison() {
         let dir = tempfile::tempdir().unwrap();
         let roots = vec![dir.path().join("left"), dir.path().join("right")];
         let paths: Vec<_> = roots.iter().map(|root| Some(root.join("file"))).collect();
@@ -3324,19 +3326,116 @@ mod tests {
             .set_status(child, tab.comparison.row_status(&row.paths));
         let mut shared = Shared::for_test();
         let items = tab.action_items(false, &shared.shortcuts);
-        assert!(subfolder_action(items.clone()).is_none());
-        let action = items.into_iter().find_map(|item| match item {
-            menu::Item::Action { label, message, .. } if label == tr!("Compare Selected Files") => {
-                message
-            }
-            _ => None,
-        });
+        let action = compare_action(items);
         let mut events = Vec::new();
         let _ = tab.update(action.unwrap(), &mut shared, &mut events);
         assert!(
             matches!(events.as_slice(), [Event::Open(Comparison::Files { paths: opened, .. })]
             if opened == &paths)
         );
+    }
+
+    #[test]
+    fn enter_and_search_compare_folders_without_toggling_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, mut shared) = marked_tab(dir.path());
+        let folder = row_of(&tab, &["skip"]);
+        let paths: Vec<_> = tab.roots.iter().map(|root| root.join("skip")).collect();
+        let mut events = Vec::new();
+        let _ = tab.update(Message::RowPressed(0, folder), &mut shared, &mut events);
+        let expanded = tab.tree.node(folder).expanded;
+        let _ = tab.update(Message::RowPressed(0, folder), &mut shared, &mut events);
+        assert_ne!(tab.tree.node(folder).expanded, expanded);
+        let _ = tab.update(Message::ToggleExpand(folder), &mut shared, &mut events);
+        assert_eq!(tab.tree.node(folder).expanded, expanded);
+        assert!(events.is_empty());
+        let _ = tab.command(Command::Activate, &mut shared, &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(tab.tree.node(folder).expanded, expanded);
+        let _ = tab.update(
+            Message::SearchStart("skip".into()),
+            &mut shared,
+            &mut events,
+        );
+        let _ = tab.update(
+            Message::SearchKey(EntryKey::Activate),
+            &mut shared,
+            &mut events,
+        );
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert!(
+                matches!(event, Event::Open(Comparison::Folders { paths: opened, .. })
+                if opened == paths)
+            );
+        }
+        assert_eq!(tab.tree.node(folder).expanded, expanded);
+    }
+
+    #[test]
+    fn command_click_compares_only_the_two_files_in_pane_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("left"), dir.path().join("right")];
+        let files = [roots[0].join("old"), roots[1].join("new")];
+        for (root, path) in roots.iter().zip(&files) {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(path, "contents").unwrap();
+        }
+        let mut shared = Shared::for_test();
+        let (mut tab, _) = DirDiff::new(roots, Vec::new(), false, &mut shared);
+        finish_scan(&mut tab);
+        let ids = [row_of(&tab, &["old"]), row_of(&tab, &["new"])];
+        for first in [0, 1] {
+            let second = 1 - first;
+            let mut events = Vec::new();
+            for message in [
+                Message::RowPressed(first, ids[first]),
+                Message::Modifiers(Modifiers::COMMAND),
+                Message::RowPressed(second, ids[second]),
+                Message::Modifiers(Modifiers::empty()),
+            ] {
+                let _ = tab.update(message, &mut shared, &mut events);
+            }
+            assert!(events.is_empty());
+            assert_eq!(
+                tab.selected(),
+                [ids[second]],
+                "only the focused file is actionable"
+            );
+            let _ = tab.command(Command::Activate, &mut shared, &mut events);
+            assert_eq!(events.len(), 1);
+            let _ = tab.update(
+                Message::RowRightPressed(first, ids[first]),
+                &mut shared,
+                &mut events,
+            );
+            let action = compare_action(tab.action_items(false, &shared.shortcuts)).unwrap();
+            let _ = tab.update(action, &mut shared, &mut events);
+            assert_eq!(events.len(), 2);
+            for event in events {
+                assert!(matches!(event, Event::Open(Comparison::Files { paths, .. })
+                    if paths == files.clone().map(Some)));
+            }
+        }
+        std::fs::rename(&files[0], dir.path().join("moved")).unwrap();
+        let mut events = Vec::new();
+        let _ = tab.command(Command::Activate, &mut shared, &mut events);
+        assert!(events.is_empty(), "never open just the surviving file");
+    }
+
+    #[test]
+    fn compare_selected_replaces_the_subfolder_and_mark_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, shared) = marked_tab(dir.path());
+        tab.sel.set(row_of(&tab, &["skip"]));
+        for full in [false, true] {
+            let items = tab.action_items(full, &shared.shortcuts);
+            assert!(!items.iter().any(|item| matches!(item,
+                menu::Item::Action { label, .. } if matches!(label.as_str(),
+                    "Compare Subfolders" | "Mark Selected File" | "Compare with Marked File")
+            )));
+            assert!(compare_action(items).is_some());
+        }
     }
 
     fn shortcuts_with_remapped_stop() -> Bindings {
@@ -3929,13 +4028,22 @@ mod tests {
     }
 
     #[test]
-    fn excluding_a_row_uses_normal_cursor_fallback_and_mark_reset() {
+    fn excluding_a_row_uses_normal_cursor_fallback_and_resets_the_pair() {
         let dir = tempfile::tempdir().unwrap();
         let (mut tab, mut shared) = marked_tab(dir.path());
-        tab.marked = Some((row_of(&tab, &["noise"]), 1));
-        tab.sel.set(row_of(&tab, &["keep"]));
-
         let mut events = Vec::new();
+        let noise = row_of(&tab, &["noise"]);
+        let keep = row_of(&tab, &["keep"]);
+        for message in [
+            Message::RowPressed(1, noise),
+            Message::Modifiers(Modifiers::COMMAND),
+            Message::RowPressed(0, keep),
+        ] {
+            let _ = tab.update(message, &mut shared, &mut events);
+        }
+        assert!(tab.sel.is_selected(1, noise));
+        assert!(tab.sel.is_selected(0, keep));
+
         let _ = tab.update(Message::Exclude, &mut shared, &mut events);
         finish_scan(&mut tab);
         assert_eq!(
@@ -3943,7 +4051,7 @@ mod tests {
             tab.tree.root(),
             "use the normal scan fallback"
         );
-        assert!(tab.marked.is_none(), "use the normal scan mark reset");
+        assert!(!tab.sel.is_selected(1, row_of(&tab, &["noise"])));
     }
 
     mod exclusion_panel_tests {
@@ -4687,7 +4795,6 @@ mod tests {
             modifiers(&mut tab, &mut shared, Modifiers::empty());
             finish_scan(&mut tab);
             select(&mut tab, &mut shared, &["keep"], 1);
-            dispatch(&mut tab, &mut shared, Message::Mark);
             let manage = view.labels(&tab, &shared).required("Manage");
             view.click(&mut tab, &mut shared, manage.center());
 
@@ -4707,7 +4814,6 @@ mod tests {
             finish_scan(&mut tab);
 
             let labels = view.labels(&tab, &shared);
-            assert!(tab.marked.is_none());
             assert!(labels.find("Manage").is_none());
             assert_eq!(
                 dispatch(&mut tab, &mut shared, Message::RestoreAllExclusions),
@@ -4767,20 +4873,10 @@ mod tests {
     #[test]
     fn the_tab_menu_keeps_its_previous_items() {
         let dir = tempfile::tempdir().unwrap();
-        let mut tab = exclusion_tab(dir.path(), &["noise.log"], None);
-        let shared = Shared::for_test();
-        tab.sel.set(row_of(&tab, &["noise.log"]));
+        let (mut tab, shared) = marked_tab(dir.path());
+        tab.sel.set(row_of(&tab, &["noise"]));
 
-        assert!(
-            tab.action_items(false, &shared.shortcuts)
-                .iter()
-                .any(|item| matches!(
-                    item,
-                    menu::Item::Action { label, message: Some(_), .. }
-                        if label == &tr!("Compare Selected Files")
-                )),
-            "the context menu keeps the items it had"
-        );
+        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_some());
         assert!(
             !tab.menu_items(&shared).iter().any(|item| matches!(
                 item,
