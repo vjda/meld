@@ -75,10 +75,10 @@ impl<Message> TextPane<'_, Message> {
             };
             let x = g.text.x;
             let Some(hidden) = &fold.hidden else {
-                label(renderer, x - g.lh, g.lh, "−".into());
+                label(renderer, x - g.lh, g.lh, "▾".into());
                 continue;
             };
-            label(renderer, x - g.lh, g.lh, "+".into());
+            label(renderer, x - g.lh, g.lh, "▸".into());
             let bar = Rectangle::new(Point::new(x, y), Size::new(g.text.width, g.lh));
             let selected = self
                 .buffer
