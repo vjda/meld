@@ -127,7 +127,8 @@ impl<'a, Message> ChunkMap<'a, Message> {
     /// largest number of visual rows instead.
     pub fn lines(mut self, line_count: usize, max_line_count: usize) -> Self {
         self.line_count = line_count.max(1);
-        self.max_line_count = max_line_count.max(self.line_count);
+        // The largest visual row count can be smaller than this file's line count.
+        self.max_line_count = max_line_count;
         self
     }
 
@@ -193,6 +194,13 @@ impl<'a, Message> ChunkMap<'a, Message> {
         self.source.filter(|_| self.map_style != MapStyle::Chunks)
     }
 
+    /// The viewport's position in miniature rows, including partial lines.
+    fn source_position(&self, y: f32, lines: usize) -> f32 {
+        let wrap = or_identity(self.wrap);
+        let (line, frac) = wrap.line_at_y(y, self.line_height, lines);
+        wrap.unwrapped_row(line) as f32 + frac
+    }
+
     /// Vertical offset of the miniature (whole lines) in a strip `height`
     /// tall: zero when the text fits, else following the pane's scroll
     /// position proportionally, like `GtkSourceMap`.
@@ -209,15 +217,16 @@ impl<'a, Message> ChunkMap<'a, Message> {
     /// The scroll request for a click at `y` on the source miniature:
     /// centre the clicked line.
     fn source_scroll_for(&self, lines: usize, y: f32, height: f32) -> MapScroll {
-        let offset = self.source_offset(lines, height);
-        let pos = ((y + offset) / SOURCE_LINE).clamp(0.0, lines as f32);
-        let line = (pos.floor() as usize).min(lines.saturating_sub(1));
         let wrap = or_identity(self.wrap);
+        let rows = wrap.unwrapped_row(lines);
+        let offset = self.source_offset(rows, height);
+        let pos = ((y + offset) / SOURCE_LINE).clamp(0.0, rows as f32);
+        let line = wrap.line_at_unwrapped_row(pos.floor() as usize);
         let lh = self.line_height;
         let y = wrap.y_for_line(line, lh) + pos.fract() * wrap.line_height(line, lh);
         let max = (self.upper() - self.viewport_height).max(0.0);
         MapScroll {
-            fraction: pos / lines.max(1) as f32,
+            fraction: pos / rows as f32,
             scroll_y: (y - self.viewport_height / 2.0).clamp(0.0, max).floor(),
         }
     }
@@ -250,12 +259,17 @@ impl<'a, Message> ChunkMap<'a, Message> {
         size.width.to_bits().hash(&mut h);
         size.height.to_bits().hash(&mut h);
         self.rows().hash(&mut h);
+        let wrap = or_identity(self.wrap);
+        if wrap.is_projected() {
+            for hidden in wrap.folds().iter().filter_map(|f| f.hidden.as_ref()) {
+                hidden.hash(&mut h);
+            }
+        }
         self.map_style.hash(&mut h);
         if let Some(b) = self.source_buffer() {
             (b.revision(), b.line_count(), b.lines().as_ptr() as usize).hash(&mut h);
-            self.source_offset(b.display_line_count(), size.height)
-                .to_bits()
-                .hash(&mut h);
+            let rows = wrap.unwrapped_row(b.display_line_count());
+            self.source_offset(rows, size.height).to_bits().hash(&mut h);
             let t = self.style.text;
             for c in [t.r, t.g, t.b, t.a] {
                 c.to_bits().hash(&mut h);
@@ -288,9 +302,12 @@ impl<Message> ChunkMap<'_, Message> {
         let (width, height) = (bounds.width, bounds.height);
         let style = self.style;
         let lines = buffer.display_line_count();
-        let offset = self.source_offset(lines, height);
+        let wrap = or_identity(self.wrap);
+        let rows = wrap.unwrapped_row(lines);
+        let offset = self.source_offset(rows, height);
         let first = (offset / SOURCE_LINE).floor() as usize;
-        let last = (((offset + height) / SOURCE_LINE).ceil() as usize).min(lines);
+        let last = (((offset + height) / SOURCE_LINE).ceil() as usize).min(rows);
+        let visible = wrap.line_at_unwrapped_row(first)..wrap.line_at_unwrapped_row(last);
         let key = self.cache_key(bounds.size());
         if state.key.get() != key {
             state.key.set(key);
@@ -299,20 +316,22 @@ impl<Message> ChunkMap<'_, Message> {
         let compact = self.map_style == MapStyle::CompactSource;
         let map = state.cache.draw(renderer, bounds.size(), |frame| {
             frame.fill_rectangle(Point::ORIGIN, bounds.size(), style.widget_background);
-            let text_h = (lines as f32 * SOURCE_LINE - offset).min(height);
+            let text_h = (rows as f32 * SOURCE_LINE - offset).min(height);
             frame.fill_rectangle(Point::ORIGIN, Size::new(width, text_h), style.map_base);
-            let y_of = |line: usize| line as f32 * SOURCE_LINE - offset;
+            let y_of = |line: usize| wrap.unwrapped_row(line) as f32 * SOURCE_LINE - offset;
             // Chunk backgrounds (no room for zero-height inserts).
-            let start = self.chunks.partition_point(|c| c.lines.end <= first);
+            let start = self
+                .chunks
+                .partition_point(|c| c.lines.end <= visible.start);
             for c in &self.chunks[start..] {
-                if c.lines.start >= last {
+                if c.lines.start >= visible.end {
                     break;
                 }
                 if c.lines.is_empty() {
                     continue;
                 }
                 let y0 = y_of(c.lines.start);
-                let h = (c.lines.end - c.lines.start) as f32 * SOURCE_LINE;
+                let h = y_of(c.lines.end) - y0;
                 frame.fill_rectangle(
                     Point::new(0.0, y0),
                     Size::new(width, h),
@@ -331,7 +350,7 @@ impl<Message> ChunkMap<'_, Message> {
             };
             let max_cols = ((width - 2.0) / cell).floor().max(0.0) as usize;
             let bar_h = SOURCE_LINE - 1.0;
-            for line in first..last {
+            for line in wrap.text_lines(visible) {
                 let y = y_of(line) + 0.5;
                 let runs = source_runs(buffer.line(line), tab, max_cols, compact);
                 for (s, e) in runs {
@@ -346,12 +365,7 @@ impl<Message> ChunkMap<'_, Message> {
 
         // Viewport handle over the lines shown in the pane.
         let mut frame = Frame::new(renderer, bounds.size());
-        let wrap = or_identity(self.wrap);
-        let lh = self.line_height;
-        let at = |y: f32| {
-            let (line, frac) = wrap.line_at_y(y, lh, lines);
-            (line as f32 + frac) * SOURCE_LINE - offset
-        };
+        let at = |y| self.source_position(y, lines) * SOURCE_LINE - offset;
         let y0 = at(self.scroll_y);
         let y1 = at(self.scroll_y + self.viewport_height).max(y0 + 2.0);
         let handle = Path::rectangle(
@@ -588,6 +602,137 @@ mod tests {
         assert_eq!(map.rows(), 95);
         assert_eq!(map.height_scale(), 1.0);
         assert_eq!(map.upper(), 1000.0);
+        // Wrapping alone still shows one miniature row per real line.
+        let map = map
+            .viewport(0.0, 40.0, 10.0)
+            .map_style(MapStyle::CompactSource)
+            .source(&buffer);
+        assert_eq!(map.scroll_at(SOURCE_LINE, 600.0).scroll_y, 40.0);
+    }
+
+    fn folded(buffer: &Buffer, start: usize) -> WrapLayout {
+        let hidden = start..start + 900;
+        let mut wrap = WrapLayout::default();
+        wrap.set_folds(vec![crate::Fold {
+            candidate: hidden.clone(),
+            hidden: Some(hidden),
+        }]);
+        wrap.update(buffer);
+        wrap
+    }
+
+    #[test]
+    fn folded_overview_scales_to_the_longest_visible_pane() {
+        let buffer = Buffer::new(vec![String::new(); 1000]);
+        let wrap = folded(&buffer, 50);
+        let style = PaneStyle::light();
+        let map: ChunkMap<'_, ()> = chunk_map(&[], &style)
+            .lines(1000, 101)
+            .wrap(Some(&wrap))
+            .viewport(0.0, 200.0, 10.0);
+        let middle = map.scroll_for(250.0, 500.0);
+        assert_eq!(middle.fraction, 0.5);
+        assert_eq!(middle.scroll_y, 430.0);
+    }
+
+    #[test]
+    fn moving_a_fold_invalidates_the_miniature_even_at_the_same_height() {
+        let buffer = Buffer::new((0..1000).map(|i| i.to_string()).collect());
+        let style = PaneStyle::light();
+        let key = |start| {
+            let wrap = folded(&buffer, start);
+            chunk_map::<()>(&[], &style)
+                .lines(1000, 101)
+                .wrap(Some(&wrap))
+                .map_style(MapStyle::CompactSource)
+                .source(&buffer)
+                .cache_key(Size::new(40.0, 600.0))
+        };
+        assert_ne!(key(0), key(100));
+    }
+
+    #[test]
+    fn folded_source_maps_keep_one_row_per_line_when_wrapping_changes() {
+        use crate::{ChunkKind, WrapMode};
+        let mut lines = vec![String::new(); 105];
+        lines[0] = "x".repeat(81);
+        lines[1] = "changed".into();
+        lines[2] = vec!["y".repeat(45); 3].join(" ");
+        let buffer = Buffer::new(lines);
+        let chunks = [MapChunk {
+            lines: 1..2,
+            kind: ChunkKind::Replace,
+        }];
+        let style = PaneStyle::light();
+        let mut wrap = WrapLayout::default();
+        wrap.set_columns(80);
+        wrap.set_folds(vec![crate::Fold {
+            candidate: 5..105,
+            hidden: Some(5..105),
+        }]);
+        for mode in [MapStyle::CompactSource, MapStyle::FullSource] {
+            for (wrapping, top, middle) in
+                [(WrapMode::Word, 10.0, 35.0), (WrapMode::Char, 20.0, 40.0)]
+            {
+                wrap.set_mode(wrapping);
+                wrap.update(&buffer);
+                let map = chunk_map::<()>(&chunks, &style)
+                    .lines(105, 8)
+                    .wrap(Some(&wrap))
+                    .viewport(top, 10.0, 10.0)
+                    .map_style(mode)
+                    .source(&buffer);
+                assert_eq!(map.rows(), 8);
+                // Five lines and one placeholder, regardless of which line wraps.
+                let click = |row| map.scroll_at(row * SOURCE_LINE, 100.0);
+                assert_eq!(click(1.5).scroll_y, top);
+                assert_eq!(click(2.5).scroll_y, middle - 5.0);
+                assert_eq!(click(5.5).scroll_y, 70.0);
+                assert_eq!(click(1.5).fraction, 1.5 / 6.0);
+                assert_eq!(map.source_position(top, 105), 1.0);
+                assert_eq!(map.source_position(middle, 105), 2.5);
+                assert_eq!(map.source_position(80.0, 105), 6.0);
+            }
+        }
+    }
+
+    #[test]
+    fn folded_source_map_end_click_reaches_the_end_of_a_wrapped_line() {
+        let mut lines = vec![String::new(); 904];
+        lines[903] = "x".repeat(120);
+        let buffer = Buffer::new(lines);
+        let mut wrap = folded(&buffer, 0);
+        wrap.set_mode(crate::WrapMode::Char);
+        wrap.set_columns(10);
+        wrap.update(&buffer);
+        let style = PaneStyle::light();
+        let map = chunk_map::<()>(&[], &style)
+            .lines(904, 16)
+            .wrap(Some(&wrap))
+            .viewport(0.0, 100.0, 10.0)
+            .map_style(MapStyle::CompactSource)
+            .source(&buffer);
+        let end = map.scroll_at(5.0 * SOURCE_LINE, 100.0);
+        assert_eq!(end.fraction, 1.0);
+        assert_eq!(end.scroll_y, 110.0);
+    }
+
+    #[test]
+    fn source_map_centres_the_first_visible_line_after_a_fold() {
+        let buffer = Buffer::new(vec![String::new(); 1000]);
+        let wrap = folded(&buffer, 50);
+        let style = PaneStyle::light();
+        for mode in [MapStyle::CompactSource, MapStyle::FullSource] {
+            let map: ChunkMap<'_, ()> = chunk_map(&[], &style)
+                .lines(1000, 101)
+                .wrap(Some(&wrap))
+                .viewport(400.0, 200.0, 10.0)
+                .map_style(mode)
+                .source(&buffer);
+            let s = map.scroll_at(51.0 * SOURCE_LINE, 600.0);
+            assert_eq!(s.scroll_y, 410.0);
+            assert_eq!(s.fraction, 51.0 / 101.0);
+        }
     }
 
     #[test]

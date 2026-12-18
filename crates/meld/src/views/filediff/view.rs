@@ -5,8 +5,8 @@
 use std::fmt;
 
 use iced::widget::{
-    Space, button, checkbox, column, container, pick_list, row, space, stack, text, text_input,
-    tooltip,
+    Space, button, checkbox, column, container, pick_list, row, space, stack, svg, text,
+    text_input, tooltip,
 };
 use iced::{Alignment, Background, Element, Length, Theme};
 use meld_files::NewlineType;
@@ -122,6 +122,47 @@ fn icon_button<'a>(glyph: &'a str, tip: &'a str, message: Option<Message>) -> El
         .padding([2, 6])
         .style(ui::flat_button)
         .on_press_maybe(message);
+    icon_tooltip(b, tip)
+}
+
+fn fold_button(collapse: bool, tip: String) -> Element<'static, Message> {
+    use std::sync::LazyLock;
+
+    fn chevrons(path: &str) -> svg::Handle {
+        svg::Handle::from_memory(
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+                <path d="{path}" fill="none" stroke="black" stroke-width="1.7"
+                      stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>"#
+            )
+            .into_bytes(),
+        )
+    }
+    static COLLAPSE: LazyLock<svg::Handle> =
+        LazyLock::new(|| chevrons("M4 2 L8 6 L12 2 M4 14 L8 10 L12 14"));
+    static EXPAND: LazyLock<svg::Handle> =
+        LazyLock::new(|| chevrons("M4 6 L8 2 L12 6 M4 10 L8 14 L12 10"));
+
+    let handle: &svg::Handle = if collapse { &COLLAPSE } else { &EXPAND };
+    // Match the 16 px text line and padding of ui::tool_button.
+    let icon = svg(handle.clone())
+        .width(16)
+        .height(text::LineHeight::default().to_absolute(iced::Pixels(16.0)))
+        .style(|theme: &Theme, _| svg::Style {
+            color: Some(theme.extended_palette().background.base.text),
+        });
+    let b = button(icon)
+        .padding([4, 8])
+        .style(ui::flat_button)
+        .on_press(act(Act::SetAllCollapsed(collapse)));
+    icon_tooltip(b, tip)
+}
+
+fn icon_tooltip<'a>(
+    b: button::Button<'a, Message>,
+    tip: impl text::IntoFragment<'a>,
+) -> Element<'a, Message> {
     tooltip(
         b,
         container(text(tip).size(13))
@@ -665,6 +706,19 @@ impl FileDiff {
                 "⌦",
                 shared.shortcuts.tip(tr!("Delete change"), "delete-change"),
                 s.delete.then_some(act(Act::DeleteChange)),
+            ));
+            r = r.push(Space::new().width(8));
+            r = r.push(fold_button(
+                true,
+                shared
+                    .shortcuts
+                    .tip(tr!("Collapse all unchanged regions"), "collapse-unchanged"),
+            ));
+            r = r.push(fold_button(
+                false,
+                shared
+                    .shortcuts
+                    .tip(tr!("Expand all unchanged regions"), "expand-unchanged"),
             ));
         }
         r = r.push(Space::new().width(8));

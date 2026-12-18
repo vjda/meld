@@ -163,6 +163,8 @@ actions! {
         "copy-right-down": "Copy change below right", CopyRightDown, File, App, &["Alt+'"];
         "delete-change": "Delete change", DeleteChange, File, App, &["Alt+Delete"];
         "overview-map": "Show overview map", TogglePanel, File, App, &["F9"];
+        "collapse-unchanged": "Collapse all unchanged regions", CollapseUnchanged, File, App, &[];
+        "expand-unchanged": "Expand all unchanged regions", ExpandUnchanged, File, App, &[];
     }
     "Folder comparison" {
         "folder-compare": "Compare selected", Activate, Folder, App, &["Return"];

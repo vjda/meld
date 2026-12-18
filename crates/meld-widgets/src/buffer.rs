@@ -84,7 +84,8 @@ pub enum EditAction {
 /// An action emitted by the text pane.
 ///
 /// Pass everything except [`Action::Scrolled`], [`Action::Resized`],
-/// [`Action::WrapColumns`], [`Action::Focused`] and [`Action::ContextMenu`] (which concern the
+/// [`Action::WrapColumns`], [`Action::ToggleFold`], [`Action::RevealFold`],
+/// [`Action::Focused`] and [`Action::ContextMenu`] (which concern the
 /// application, not the text) to [`Buffer::perform`]; those are ignored by
 /// it anyway.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +120,15 @@ pub enum Action {
     /// pane wraps lines and its [`WrapLayout`](crate::wrap::WrapLayout)
     /// has a different width: pass it to `WrapLayout::set_columns`.
     WrapColumns(usize),
+    /// Toggle a region in the shared list of fold candidates.
+    ToggleFold(usize),
+    /// Reveal more lines at one edge of a folded region.
+    RevealFold {
+        /// Shared candidate index.
+        index: usize,
+        /// Reveal from the start when true, or from the end when false.
+        from_start: bool,
+    },
     /// The pane gained (`true`) or lost (`false`) keyboard focus.
     Focused(bool),
     /// Secondary click: the line/column under the pointer and the pointer
@@ -454,6 +464,8 @@ impl Buffer {
             Action::Scrolled { .. }
             | Action::Resized(_)
             | Action::WrapColumns(_)
+            | Action::ToggleFold(_)
+            | Action::RevealFold { .. }
             | Action::Focused(_)
             | Action::ContextMenu(..) => None,
         }

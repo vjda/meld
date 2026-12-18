@@ -178,6 +178,32 @@ mod tests {
     }
 
     #[test]
+    fn shared_fold_aligns_across_an_insertion() {
+        let folded = |offset: usize| {
+            let buffer = crate::Buffer::new(vec![String::new(); 1000 + offset]);
+            let hidden = 50 + offset..950 + offset;
+            let mut wrap = WrapLayout::default();
+            wrap.set_folds(vec![crate::Fold {
+                candidate: hidden.clone(),
+                hidden: Some(hidden),
+            }]);
+            wrap.update(&buffer);
+            wrap
+        };
+        let left = folded(0);
+        let right = folded(20);
+        let chunks = [DiffChunk::new(ChunkKind::Insert, 10..10, 10..30)];
+        let mut target = geo(0.0, 1020);
+        target.wrap = Some(&right);
+        // Sync halfway through the fold bar, then the line immediately below it.
+        for y in [405.0, 415.0] {
+            let mut source = geo(y, 1000);
+            source.wrap = Some(&left);
+            assert_eq!(sync_scroll(&source, &target, &chunks), y + 200.0);
+        }
+    }
+
+    #[test]
     fn scrolled_to_end_aligns_ends() {
         let chunks = [DiffChunk::new(ChunkKind::Delete, 10..60, 10..10)];
         let src = geo(geo(0.0, 300).max_scroll(), 300);

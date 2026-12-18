@@ -26,6 +26,9 @@ impl FileDiff {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.diff_gen += 1;
+        // Loaded panes can shrink before the new comparison is ready.
+        self.folds.clear();
+        self.apply_folds();
         for pane in &mut self.panes {
             pane.inline.clear();
             if pane.banner.as_ref().is_some_and(|b| b.id.transient()) {
