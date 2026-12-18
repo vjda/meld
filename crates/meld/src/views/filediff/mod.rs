@@ -631,6 +631,8 @@ pub struct FileDiff {
     settings_context_lines: i32,
     highlight_syntax: bool,
     lock_scrolling: bool,
+    /// Scrolling does not necessarily focus the pane that drove it.
+    scroll_master: Option<usize>,
     overwrite: bool,
     metrics: Metrics,
     font: Font,
@@ -717,6 +719,7 @@ impl FileDiff {
             settings_context_lines: settings.context_lines,
             highlight_syntax: settings.highlight_syntax,
             lock_scrolling: false,
+            scroll_master: None,
             overwrite: false,
             metrics,
             font,

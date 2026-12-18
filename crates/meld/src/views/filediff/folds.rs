@@ -97,6 +97,7 @@ fn plan(changes: &[MergedChunk], counts: &[usize], context: usize) -> Vec<Region
 #[derive(Debug)]
 pub struct Folds {
     collapsed: bool,
+    base_len: usize,
     regions: Vec<Region>,
 }
 
@@ -104,6 +105,7 @@ impl Folds {
     pub fn new(collapsed: bool) -> Self {
         Self {
             collapsed,
+            base_len: 0,
             regions: Vec::new(),
         }
     }
@@ -117,6 +119,11 @@ impl Folds {
     /// an expanded region into two or shift the indices of later regions.
     pub fn recompute(&mut self, differ: &Differ, counts: &[usize], context: usize) {
         let mut regions = plan(differ.all_changes(), counts, context);
+        // An edit changes one pane. If it shifted base coordinates, match
+        // overrides on the unchanged left pane instead.
+        let base_len = counts.get(1).copied().unwrap_or_default();
+        let anchor = if base_len == self.base_len { 1 } else { 0 };
+        self.base_len = base_len;
         let mut overrides = self
             .regions
             .iter()
@@ -126,15 +133,15 @@ impl Folds {
             })
             .peekable();
         for region in &mut regions {
-            let start = region.starts[1];
+            let start = region.starts[anchor];
             while overrides
                 .peek()
-                .is_some_and(|r| r.starts[1] + r.len <= start)
+                .is_some_and(|r| r.starts[anchor] + r.len <= start)
             {
                 overrides.next();
             }
             if let Some(old) = overrides.peek()
-                && old.starts[1] < start + region.len
+                && old.starts[anchor] < start + region.len
             {
                 // Keep the number of lines revealed at each edge.
                 region.hidden = old.hidden.as_ref().and_then(|h| {

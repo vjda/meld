@@ -806,11 +806,22 @@ impl FileDiff {
     /// Install fresh ranges before updating any row table or measuring a
     /// navigation target, including after edits that shortened the buffer.
     pub(super) fn apply_folds(&mut self) {
+        let mut projection_changed = false;
         for i in 0..self.panes.len() {
-            let folds = self.folds.pane(i).collect();
+            let folds: Vec<_> = self.folds.pane(i).collect();
             self.relayout(i, self.metrics.line_height, true, |layout| {
+                projection_changed |= layout
+                    .folds()
+                    .iter()
+                    .filter_map(|f| f.hidden.as_ref())
+                    .ne(folds.iter().filter_map(|f| f.hidden.as_ref()));
                 layout.set_folds(folds)
             });
+        }
+        // A shorter pane may have clamped its scroll while folded. Its
+        // independent top-line anchor no longer tracks the master's change.
+        if projection_changed && let Some(master) = self.scroll_master.or(self.focus_pane()) {
+            self.sync_scroll(master);
         }
     }
 
@@ -1009,6 +1020,7 @@ impl FileDiff {
 
     /// `_sync_vscroll` / `_sync_hscroll` from `master`.
     pub(super) fn sync_scroll(&mut self, master: usize) {
+        self.scroll_master = Some(master);
         if self.lock_scrolling {
             return;
         }

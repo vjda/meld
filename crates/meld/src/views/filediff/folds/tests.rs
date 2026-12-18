@@ -168,6 +168,68 @@ fn comparison(n: usize, collapsed: bool) -> (FileDiff, Shared) {
 }
 
 #[test]
+fn expanding_a_region_survives_an_insertion_larger_than_the_region_in_the_base() {
+    let (mut diff, mut shared) = comparison(2, true);
+    assert_eq!(diff.cursor_line(), Some((1, 20)));
+    let _ = diff.update(
+        Message::Pane(1, Action::ToggleFold(1)),
+        &mut shared,
+        &mut vec![],
+    );
+    let _ = diff.update(
+        Message::Paste(1, Some("extra\n".repeat(30))),
+        &mut shared,
+        &mut vec![],
+    );
+    for (pane, range) in [(0, 24..50), (1, 54..80)] {
+        let folds = diff.panes[pane].wrap.folds();
+        assert_eq!(folds[0].hidden, Some(0..17));
+        assert_eq!(folds[1].candidate, range);
+        assert_eq!(folds[1].hidden, None);
+    }
+}
+
+#[test]
+fn expanding_resyncs_the_shorter_pane_without_moving_the_scroll_source() {
+    for locked in [false, true] {
+        let (mut diff, mut shared) = comparison(2, true);
+        let lh = diff.pane_geometry(1).unwrap().line_height;
+        let size = iced::Size::new(400.0, lh * 10.0);
+        for message in [
+            Message::Pane(0, Action::Resized(size)),
+            Message::Pane(1, Action::Resized(size)),
+            Message::Paste(1, Some("extra\n".repeat(20))),
+            Message::Pane(
+                1,
+                Action::Scrolled {
+                    x: 0.0,
+                    y: 8.0 * lh,
+                },
+            ),
+        ] {
+            let _ = diff.update(message, &mut shared, &mut vec![]);
+        }
+        if locked {
+            let _ = diff.update(
+                Message::Act(Act::ToggleLockScrolling),
+                &mut shared,
+                &mut vec![],
+            );
+        }
+        let anchor = diff.pane_geometry(1).unwrap().line_y(24);
+        assert_eq!(anchor, 0.0);
+        let _ = diff.command(Command::ExpandUnchanged, &mut shared, &mut vec![]);
+        assert_eq!(diff.pane_geometry(1).unwrap().line_y(24), anchor);
+        let left = diff.pane_geometry(0).unwrap();
+        if locked {
+            assert_eq!(left.scroll_y, 0.0);
+        } else {
+            assert!((0.0..size.height).contains(&left.line_y(20)));
+        }
+    }
+}
+
+#[test]
 fn gutter_and_bar_actions_preserve_cursor_and_synchronize_three_panes() {
     let (mut diff, mut shared) = comparison(3, false);
     let cursor = diff.cursor_line();
