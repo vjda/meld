@@ -137,6 +137,9 @@ pub struct WrapLayout {
     /// width, columns, mode, text address.
     key: Option<(u64, usize, usize, usize, WrapMode, usize)>,
     folds: Vec<Fold>,
+    /// (Real line, unwrapped row) immediately after each hidden range.
+    /// This sparse index lets the miniature ignore wrapping in both directions.
+    fold_ends: Vec<(usize, usize)>,
     /// Rows before each line (`lines + 1` entries); empty for identity.
     prefix: Vec<u32>,
 }
@@ -146,6 +149,7 @@ static IDENTITY: WrapLayout = WrapLayout {
     columns: 0,
     key: None,
     folds: Vec::new(),
+    fold_ends: Vec::new(),
     prefix: Vec::new(),
 };
 
@@ -194,6 +198,12 @@ impl WrapLayout {
     /// Ranges must be sorted and disjoint. Call [`Self::update`] afterwards.
     pub fn set_folds(&mut self, folds: Vec<Fold>) {
         if self.folds != folds {
+            self.fold_ends.clear();
+            let mut removed = 0;
+            for hidden in folds.iter().filter_map(|f| f.hidden.as_ref()) {
+                removed += hidden.len().saturating_sub(1);
+                self.fold_ends.push((hidden.end, hidden.end - removed));
+            }
             self.folds = folds;
             self.key = None;
         }
@@ -222,6 +232,25 @@ impl WrapLayout {
             .hidden
             .as_ref()
             .filter(|h| h.contains(&line))
+    }
+
+    /// One row per logical line or fold bar, regardless of wrapping.
+    pub(crate) fn unwrapped_row(&self, line: usize) -> usize {
+        let line = self.hidden_range(line).map_or(line, |h| h.start);
+        let i = self.fold_ends.partition_point(|&(end, _)| end <= line);
+        match self.fold_ends[..i].last() {
+            Some(&(end, row)) => row + (line - end),
+            None => line,
+        }
+    }
+
+    /// The real line at an unwrapped row, or the first line of its fold.
+    pub(crate) fn line_at_unwrapped_row(&self, row: usize) -> usize {
+        let i = self.fold_ends.partition_point(|&(_, end)| end <= row);
+        match self.fold_ends[..i].last() {
+            Some(&(line, end)) => line + (row - end),
+            None => row,
+        }
     }
 
     /// Iterate real text lines without walking the contents of folds.
