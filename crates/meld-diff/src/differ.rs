@@ -640,6 +640,25 @@ impl Differ {
         (get(pane), get(pane + 1))
     }
 
+    /// Map a middle-pane line to its position in a neighbour before blank-line
+    /// filtering. Lines inside a change map to its start in the neighbour.
+    pub fn map_base_line(&self, pane: usize, line: usize) -> usize {
+        let diffs = match pane {
+            0 => &self.diffs[0],
+            2 => &self.diffs[1],
+            _ => return line,
+        };
+        let i = diffs.partition_point(|c| c.start_a <= line);
+        let Some(c) = diffs[..i].last() else {
+            return line;
+        };
+        if line < c.end_a {
+            c.start_b
+        } else {
+            c.end_b + (line - c.end_a)
+        }
+    }
+
     /// The whole merge cache (`all_changes`).
     pub fn all_changes(&self) -> &[MergedChunk] {
         &self.merge_cache

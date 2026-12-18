@@ -9,7 +9,17 @@ fn lines(count: usize) -> Vec<String> {
 }
 
 fn recompute(folds: &mut Folds, panes: &[Vec<String>], context: usize) {
+    recompute_filtered(folds, panes, context, false);
+}
+
+fn recompute_filtered(
+    folds: &mut Folds,
+    panes: &[Vec<String>],
+    context: usize,
+    ignore_blanks: bool,
+) {
     let mut differ = Differ::new();
+    differ.ignore_blanks = ignore_blanks;
     differ.set_sequences(panes).unwrap();
     let counts: Vec<_> = panes.iter().map(Vec::len).collect();
     folds.recompute(&differ, &counts, context);
@@ -26,6 +36,103 @@ fn identical_files_have_no_candidates_even_with_zero_context() {
     assert_eq!(folds.pane(0).count(), 0);
     recompute(&mut folds, &[lines(20), lines(20), lines(20)], 0);
     assert_eq!(folds.pane(1).count(), 0);
+}
+
+#[test]
+fn ignored_blanks_stay_in_one_fold_with_per_pane_counts_and_shared_reveals() {
+    let mut left = lines(29);
+    left[4] = "first".into();
+    left[24] = "last".into();
+    for i in [27, 10, 2] {
+        left.insert(i, String::new());
+    }
+    let panes = [left, lines(29)];
+    let mut folds = Folds::new(true);
+    recompute_filtered(&mut folds, &panes, 1, true);
+    assert_eq!(hidden(&folds, 0), [0..4, 7..25, 28..32]);
+    assert_eq!(hidden(&folds, 1), [0..3, 6..23, 26..29]);
+    folds.reveal_more(1, true);
+    folds.reveal_more(1, false);
+    recompute_filtered(&mut folds, &panes, 1, true);
+    assert_eq!(hidden(&folds, 0)[1], 12..20);
+    assert_eq!(hidden(&folds, 1)[1], 11..18);
+    // Five more would leave only two lines in pane 1. Expand both.
+    folds.reveal_more(1, false);
+    assert_eq!(hidden(&folds, 0), [0..4, 28..32]);
+    assert_eq!(hidden(&folds, 1), [0..3, 26..29]);
+    folds.toggle(1);
+    assert_eq!(hidden(&folds, 1)[1], 6..23);
+    assert!(folds.reveal_line(0, 24));
+    assert_eq!(hidden(&folds, 1), [0..3, 26..29]);
+}
+
+#[test]
+fn ignored_blanks_alone_do_not_create_folds_or_meet_the_minimum_for_another_pane() {
+    let mut base = lines(10);
+    base.insert(1, String::new());
+    let mut panes = [lines(10), base];
+    let mut folds = Folds::new(true);
+    recompute_filtered(&mut folds, &panes, 1, true);
+    assert_eq!(folds.pane(0).count(), 0);
+    panes[0][3] = "changed".into();
+    recompute_filtered(&mut folds, &panes, 1, true);
+    assert_eq!(hidden(&folds, 0), [5..10]);
+    assert_eq!(hidden(&folds, 1), [6..11]);
+    recompute_filtered(&mut folds, &panes, 0, true);
+    assert_eq!(hidden(&folds, 0), [0..3, 4..10]);
+    assert_eq!(hidden(&folds, 1), [0..4, 5..11]);
+    recompute(&mut folds, &panes, 0);
+    assert_eq!(hidden(&folds, 0), [4..10]);
+    assert_eq!(hidden(&folds, 1), [5..11]);
+}
+
+#[test]
+fn three_way_keeps_both_insertions_visible_at_a_trimmed_base_boundary() {
+    let mut left = lines(12);
+    left.insert(6, "L".into());
+    let mut base = lines(12);
+    base.insert(6, String::new());
+    let mut right = base.clone();
+    right.splice(7..7, ["R1", "R2", "R3", "R4"].map(String::from));
+    let mut folds = Folds::new(true);
+    recompute_filtered(&mut folds, &[left, base, right], 3, true);
+    assert_eq!(hidden(&folds, 0), [0..3, 10..13]);
+    assert_eq!(hidden(&folds, 1), [0..4, 10..13]);
+    assert_eq!(hidden(&folds, 2), [0..4, 14..17]);
+}
+
+#[test]
+fn three_way_keeps_context_after_an_insertion_and_replacement_at_the_same_boundary() {
+    let mut left = lines(13);
+    left.splice(6..6, ["L1", "L2", "L3", "L4"].map(String::from));
+    let mut right = lines(13);
+    right[6] = "changed".into();
+    let mut folds = Folds::new(true);
+    recompute(&mut folds, &[left, lines(13), right], 3);
+    assert_eq!(hidden(&folds, 0), [0..3, 14..17]);
+    assert_eq!(hidden(&folds, 1), [0..3, 10..13]);
+    assert_eq!(hidden(&folds, 2), [0..3, 10..13]);
+}
+
+#[test]
+fn three_way_maps_one_sided_changes_across_ignored_blanks() {
+    let mut left = lines(30);
+    left[9] = "left".into();
+    left.insert(14, String::new());
+    let mut right = lines(30);
+    right[19] = "right".into();
+    right.insert(4, String::new());
+    let mut base = lines(30);
+    base.insert(25, String::new());
+    let mut folds = Folds::new(true);
+    recompute_filtered(&mut folds, &[left, base, right], 1, true);
+    assert_eq!(hidden(&folds, 0), [0..8, 11..19, 22..31]);
+    assert_eq!(hidden(&folds, 1), [0..8, 11..18, 21..31]);
+    assert_eq!(hidden(&folds, 2), [0..9, 12..19, 22..31]);
+    assert!(folds.reveal_line(2, 8));
+    for pane in 0..3 {
+        assert_eq!(folds.pane(pane).next().unwrap().hidden, None);
+    }
 }
 
 #[test]
