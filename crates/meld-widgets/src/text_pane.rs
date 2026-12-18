@@ -413,9 +413,9 @@ pub struct State<P> {
     last_text_size: Option<f32>,
     /// Wrap columns last asked for with `Action::WrapColumns`.
     reported_columns: Option<usize>,
-    /// Where the last up/down move by visual row put the cursor, and the
-    /// x it aims for (kept while moving through shorter rows).
-    goal: Option<(Position, f32)>,
+    /// Expected cursor revision and position after a vertical move, plus
+    /// the preferred x to keep through shorter rows.
+    goal: Option<(u64, Position, f32)>,
     preedit: Option<input_method::Preedit>,
     modifiers: keyboard::Modifiers,
     cache: RefCell<LineCache<P>>,
@@ -971,13 +971,13 @@ impl<'a, Message> TextPane<'a, Message> {
         &self,
         cache: &mut LineCache<P>,
         g: &Geometry<'_>,
-        goal: Option<(Position, f32)>,
+        goal: Option<(u64, Position, f32)>,
         delta: isize,
     ) -> (Position, f32) {
         let c = self.buffer.cursor();
         let (k, x) = self.cursor_location(cache, g);
         let goal = match goal {
-            Some((p, gx)) if p == c => gx,
+            Some((rev, p, gx)) if rev == self.buffer.cursor_revision() && p == c => gx,
             _ => x,
         };
         let current = g.wrap.hidden_range(c.line).map_or(c.line, |h| h.start);
@@ -1088,7 +1088,9 @@ impl<'a, Message> TextPane<'a, Message> {
             };
             let goal = state.goal;
             let (target, goal) = self.vertical_target(state.cache.get_mut(), g, goal, delta);
-            state.goal = Some((target, goal));
+            // Click and ExtendTo each advance the cursor revision once.
+            // Moving away and back must not restore an old preferred x.
+            state.goal = Some((self.buffer.cursor_revision() + 1, target, goal));
             shell.capture_event();
             self.publish(
                 shell,
@@ -2772,6 +2774,59 @@ mod tests {
             b.perform(action);
         }
         assert_eq!(b.selected_text().as_deref(), Some("a\nb\nc\nd\n"));
+    }
+
+    #[test]
+    fn folded_vertical_goal_expires_after_horizontal_motion() {
+        use key::Named::{ArrowDown, ArrowLeft, ArrowRight};
+
+        let renderer = renderer();
+        let style = PaneStyle::default();
+        let mut b = Buffer::from_text("abcdef\nx\nabcdef\na\nb\nc");
+        let mut w = WrapLayout::default();
+        w.set_folds(vec![crate::Fold {
+            candidate: 3..6,
+            hidden: Some(3..6),
+        }]);
+        w.update(&b);
+        let node = layout::Node::new(Size::new(400.0, 200.0));
+        let mut tree = Tree::empty();
+        let mut send_event = |b: &mut Buffer, event: Event| {
+            let mut pane = text_pane(b, &style).wrap(&w).on_action(|a| a);
+            let widget: &mut dyn Widget<Action, iced::Theme, iced::Renderer> = &mut pane;
+            tree.diff(&*widget);
+            let mut actions = Vec::new();
+            let mut shell = Shell::new(&mut actions);
+            widget.update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(60.0, 5.0)),
+                &renderer,
+                &mut clipboard(),
+                &mut shell,
+                &Rectangle::with_size(node.size()),
+            );
+            assert!(shell.is_event_captured());
+            drop(pane);
+            for action in actions {
+                assert_eq!(b.perform(action), None);
+            }
+        };
+        send_event(
+            &mut b,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        );
+        for (keys, column) in [
+            (&[ArrowDown, ArrowDown][..], 5),
+            (&[ArrowDown, ArrowLeft, ArrowRight, ArrowDown][..], 1),
+        ] {
+            b.set_cursor(Position::new(0, 5), false);
+            for &key in keys {
+                send_event(&mut b, named(key, keyboard::Modifiers::empty()));
+            }
+            assert_eq!(b.cursor(), Position::new(2, column));
+        }
     }
 
     #[test]
