@@ -650,21 +650,24 @@ impl LineNumbers<'_> {
 /// The 0-based lines whose tops are in `0..height`, and those tops, for
 /// `geometry`; also the line partly above the top.
 pub fn lines_in_view(geometry: &PaneGeometry, height: f32) -> Vec<(usize, f32)> {
-    let count = geometry.line_count;
-    // The first line that ends below the top
-    let (mut low, mut high) = (0, count);
-    while low < high {
-        let middle = (low + high) / 2;
-        if geometry.line_y(middle + 1) <= 0.0 {
-            low = middle + 1;
+    let wrap = geometry
+        .wrap
+        .unwrap_or(meld_widgets::WrapLayout::identity());
+    let mut visible = wrap.visible_lines(
+        geometry.scroll_y - geometry.top,
+        height,
+        geometry.line_height,
+        geometry.line_count,
+    );
+    let mut numbers = Vec::new();
+    while let Some(line) = visible.next() {
+        if let Some(hidden) = wrap.hidden_range(line) {
+            visible.start = hidden.end;
         } else {
-            high = middle;
+            numbers.push((line, geometry.line_y(line)));
         }
     }
-    (low..count)
-        .map(|line| (line, geometry.line_y(line)))
-        .take_while(|&(_, y)| y < height)
-        .collect()
+    numbers
 }
 
 impl<M> canvas::Program<M> for LineNumbers<'_> {
@@ -1351,6 +1354,30 @@ mod tests {
         let tops = fit_cards(&starts, &anchors, &heights, 0.0, 0.0, 400.0);
         // Every step on its line
         assert_eq!(tops, [40.0, 0.0, 20.0, 90.0, 70.0]);
+    }
+
+    #[test]
+    fn a_fold_skips_hidden_numbers_and_keeps_the_next_card_on_its_line() {
+        let buffer = meld_widgets::Buffer::new(vec![String::new(); 100]);
+        let mut wrap = meld_widgets::WrapLayout::default();
+        wrap.set_folds(vec![meld_widgets::Fold {
+            candidate: 2..95,
+            hidden: Some(2..95),
+        }]);
+        wrap.update(&buffer);
+        let pane = PaneGeometry {
+            wrap: Some(&wrap),
+            top: 10.0,
+            ..geometry(40.0).unwrap()
+        };
+        assert_eq!(
+            lines_in_view(&pane, 60.0),
+            [(1, -10.0), (95, 30.0), (96, 50.0)]
+        );
+        assert_eq!(
+            wanted_tops(&[card(Some((96, 96)), None)], [None, Some(pane)]),
+            [30.0]
+        );
     }
 
     #[test]
