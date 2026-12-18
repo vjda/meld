@@ -54,10 +54,10 @@ You can also double-click a file.
 </p>
 
 <p>
-To compare files with different names, click the first file.
-Hold <key>Ctrl</key> (<key>Command</key> on macOS) and click the second file in another pane.
+To compare two files or two subfolders with different names, click the first item.
+Hold <key>Ctrl</key> (<key>Command</key> on macOS) and click the second item in another pane.
 Press <key>Enter</key> or choose <gui>Compare Selected</gui>.
-The files appear in pane order, regardless of which file you clicked first.
+The items appear in pane order, regardless of which item you clicked first.
 </p>
 
 <p>
