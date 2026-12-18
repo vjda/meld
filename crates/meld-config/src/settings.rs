@@ -176,6 +176,8 @@ pub const TIMESTAMP_RESOLUTIONS: [(i32, &str); 5] = [
 pub const DEFAULT_LINE_HEIGHT: f64 = 1.35;
 /// Range of the `line-height` multiplier.
 pub const LINE_HEIGHT_RANGE: (f64, f64) = (1.00, 2.50);
+/// Unchanged lines to keep on each side of a change when folding.
+pub const CONTEXT_LINES_RANGE: (i32, i32) = (0, 100);
 /// Range of `diff-color-opacity`, in percent.
 pub const DIFF_COLOR_OPACITY_RANGE: (i32, i32) = (10, 100);
 /// Range of `ailens-file-row-spacing`.
@@ -227,6 +229,8 @@ pub struct Settings {
     pub line_height: f64,
     pub show_overview_map: bool,
     pub overview_map_style: OverviewMapStyle,
+    pub collapse_unchanged: bool,
+    pub context_lines: i32,
     pub ignore_blank_lines: bool,
     pub use_system_editor: bool,
     pub custom_editor_command: String,
@@ -349,6 +353,8 @@ impl Default for Settings {
             line_height: DEFAULT_LINE_HEIGHT,
             show_overview_map: true,
             overview_map_style: OverviewMapStyle::Chunkmap,
+            collapse_unchanged: false,
+            context_lines: 3,
             ignore_blank_lines: false,
             use_system_editor: true,
             custom_editor_command: String::new(),
@@ -479,7 +485,7 @@ impl Settings {
         atomic_write(path.as_ref(), text.as_bytes())
     }
 
-    /// Clamp ranged keys into their gschema ranges.
+    /// Clamp ranged keys into their allowed ranges.
     pub fn sanitized(mut self) -> Settings {
         let (lo, hi) = LINE_HEIGHT_RANGE;
         self.line_height = if self.line_height.is_finite() {
@@ -487,6 +493,8 @@ impl Settings {
         } else {
             DEFAULT_LINE_HEIGHT
         };
+        let (lo, hi) = CONTEXT_LINES_RANGE;
+        self.context_lines = self.context_lines.clamp(lo, hi);
         let (lo, hi) = DIFF_COLOR_OPACITY_RANGE;
         self.diff_color_opacity = self.diff_color_opacity.clamp(lo, hi);
         let (lo, hi) = AILENS_FILE_ROW_SPACING_RANGE;
@@ -734,7 +742,10 @@ mod tests {
     #[test]
     fn every_schema_key_is_a_setting() {
         let schema = include_str!("../../../data/org.gnome.Meld.gschema.xml");
-        let table = Settings::default().to_table();
+        let mut table = Settings::default().to_table();
+        // These application settings have no corresponding GSettings keys.
+        assert_eq!(table.remove("collapse-unchanged"), Some(false.into()));
+        assert_eq!(table.remove("context-lines"), Some(3.into()));
         let window: &toml::Table = table["window-state"].as_table().unwrap();
         let mut count = 0;
         for line in schema.lines() {
@@ -817,6 +828,27 @@ mod tests {
         assert!(s.show_line_numbers);
         // Clamped into the schema range
         assert_eq!(s.ailens_file_list_width, 120);
+    }
+
+    #[test]
+    fn folding_settings_round_trip_and_keep_other_preferences() {
+        for (input, collapse, context) in [
+            ("", false, 3),
+            ("context-lines = 0", false, 0),
+            ("collapse-unchanged = true\ncontext-lines = 100", true, 100),
+            ("context-lines = -1", false, 0),
+            ("context-lines = 101", false, 100),
+            ("collapse-unchanged = true\ncontext-lines = 'many'", true, 3),
+            ("collapse-unchanged = 1\ncontext-lines = 7", false, 7),
+        ] {
+            let settings = Settings::from_toml_str(&format!("indent-width = 2\n{input}")).unwrap();
+            let saved = settings.to_toml_string().unwrap();
+            let table: toml::Table = toml::from_str(&saved).unwrap();
+            assert_eq!(table["collapse-unchanged"].as_bool(), Some(collapse));
+            assert_eq!(table["context-lines"].as_integer(), Some(context));
+            assert_eq!(settings.indent_width, 2);
+            assert_eq!(Settings::from_toml_str(&saved).unwrap(), settings);
+        }
     }
 
     #[test]

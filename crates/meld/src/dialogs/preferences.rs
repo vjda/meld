@@ -103,6 +103,7 @@ pub enum BoolKey {
     ShowLineNumbers,
     SpaceDrawer,
     ShowOverviewMap,
+    CollapseUnchanged,
     /// `use-system-editor`, inverted.
     CustomEditor,
     ShallowComparison,
@@ -123,6 +124,7 @@ impl BoolKey {
             BoolKey::ShowLineNumbers => s.show_line_numbers,
             BoolKey::SpaceDrawer => s.enable_space_drawer,
             BoolKey::ShowOverviewMap => s.show_overview_map,
+            BoolKey::CollapseUnchanged => s.collapse_unchanged,
             BoolKey::CustomEditor => !s.use_system_editor,
             BoolKey::ShallowComparison => s.folder_shallow_comparison,
             BoolKey::IgnoreSymlinks => s.folder_ignore_symlinks,
@@ -149,6 +151,7 @@ impl BoolKey {
             BoolKey::ShowLineNumbers => &mut s.show_line_numbers,
             BoolKey::SpaceDrawer => &mut s.enable_space_drawer,
             BoolKey::ShowOverviewMap => &mut s.show_overview_map,
+            BoolKey::CollapseUnchanged => &mut s.collapse_unchanged,
             BoolKey::ShallowComparison => &mut s.folder_shallow_comparison,
             BoolKey::IgnoreSymlinks => &mut s.folder_ignore_symlinks,
             BoolKey::FilterText => &mut s.folder_filter_text,
@@ -197,6 +200,7 @@ impl TextKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpinKey {
     IndentWidth,
+    ContextLines,
     CommitMargin,
     FileRowSpacing,
     FileListWidth,
@@ -207,6 +211,10 @@ impl SpinKey {
     fn range(self) -> (i32, i32, i32) {
         match self {
             SpinKey::IndentWidth => (1, 8, 1),
+            SpinKey::ContextLines => {
+                let (lo, hi) = meld_config::settings::CONTEXT_LINES_RANGE;
+                (lo, hi, 1)
+            }
             SpinKey::CommitMargin => (70, 120, 1),
             SpinKey::FileRowSpacing => {
                 let (lo, hi) = meld_config::settings::AILENS_FILE_ROW_SPACING_RANGE;
@@ -222,6 +230,7 @@ impl SpinKey {
     fn field(self, s: &mut Settings) -> &mut i32 {
         match self {
             SpinKey::IndentWidth => &mut s.indent_width,
+            SpinKey::ContextLines => &mut s.context_lines,
             SpinKey::CommitMargin => &mut s.vc_commit_margin,
             SpinKey::FileRowSpacing => &mut s.ailens_file_row_spacing,
             SpinKey::FileListWidth => &mut s.ailens_file_list_width,
@@ -231,6 +240,7 @@ impl SpinKey {
     fn get(self, s: &Settings) -> i32 {
         match self {
             SpinKey::IndentWidth => s.indent_width,
+            SpinKey::ContextLines => s.context_lines,
             SpinKey::CommitMargin => s.vc_commit_margin,
             SpinKey::FileRowSpacing => s.ailens_file_row_spacing,
             SpinKey::FileListWidth => s.ailens_file_list_width,
@@ -1171,6 +1181,26 @@ impl Preferences {
                         tr!("Indentation Size"),
                         Some(tr!("The number of characters to indent")),
                         SpinKey::IndentWidth,
+                        s,
+                        true,
+                    ),
+                ],
+            ),
+            group(
+                Some(tr!("Unchanged Regions")),
+                None,
+                vec![
+                    switch_row(
+                        tr!("Collapse unchanged regions by default"),
+                        None,
+                        BoolKey::CollapseUnchanged,
+                        s,
+                        true,
+                    ),
+                    self.spin_row(
+                        tr!("Context lines"),
+                        Some(tr!("Keep this many lines before and after each change")),
+                        SpinKey::ContextLines,
                         s,
                         true,
                     ),
@@ -3105,6 +3135,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn context_lines_can_change_independently_of_automatic_folding() {
+        let mut shared = Shared::for_test();
+        let mut prefs = Preferences::new(&shared);
+        let mut expected = shared.settings.clone();
+        let mut apply = |message, changed, collapse, context| {
+            assert_eq!(prefs.update(message, &mut shared).changed, changed);
+            expected.collapse_unchanged = collapse;
+            expected.context_lines = context;
+            assert_eq!(shared.settings, expected);
+        };
+        let key = SpinKey::ContextLines;
+        apply(Message::SpinStep(key, 1), true, false, 4);
+        apply(Message::SpinInput(key, "0".into()), true, false, 0);
+        apply(Message::SpinStep(key, -1), false, false, 0);
+        let toggle = BoolKey::CollapseUnchanged;
+        apply(Message::Bool(toggle, true), true, true, 0);
+        apply(Message::SpinInput(key, "100".into()), true, true, 100);
+        apply(Message::SpinStep(key, 1), false, true, 100);
+        for invalid in ["", "-1", "101", "many"] {
+            apply(Message::SpinInput(key, invalid.into()), false, true, 100);
+        }
+        apply(Message::Bool(toggle, false), true, false, 100);
     }
 
     #[test]
