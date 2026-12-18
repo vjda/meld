@@ -1207,7 +1207,6 @@ impl DirDiff {
             // Archive folders are tied to this tab's lifetime.
             return (matches!(self.panes(), 2 | 3)
                 && self.archives.iter().all(Option::is_none)
-                && self.sel.len() == 1
                 && Some(id) != self.tree.root()
                 && panes.len() == self.panes()
                 && panes.iter().all(|p| p.exists && p.is_dir))
@@ -3286,7 +3285,38 @@ mod tests {
     }
 
     #[test]
-    fn compare_selected_requires_a_single_paired_subfolder_row() {
+    fn compare_selected_opens_a_file_and_subfolder_selected_in_one_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tab, mut shared) = marked_tab(dir.path());
+        let mut events = Vec::new();
+        for message in [
+            Message::RowPressed(0, row_of(&tab, &["keep"])),
+            Message::Modifiers(Modifiers::COMMAND),
+            Message::RowPressed(0, row_of(&tab, &["skip"])),
+            Message::Modifiers(Modifiers::empty()),
+        ] {
+            let _ = tab.update(message, &mut shared, &mut events);
+        }
+        assert!(events.is_empty());
+        let action = compare_action(tab.menu_items(&shared)).unwrap();
+        let _ = tab.update(action, &mut shared, &mut events);
+        let files: Vec<_> = tab
+            .roots
+            .iter()
+            .map(|root| Some(root.join("keep")))
+            .collect();
+        let folders: Vec<_> = tab.roots.iter().map(|root| root.join("skip")).collect();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().any(|event| {
+            matches!(event, Event::Open(Comparison::Files { paths, .. }) if paths == &files)
+        }));
+        assert!(events.iter().any(|event| {
+            matches!(event, Event::Open(Comparison::Folders { paths, .. }) if paths == &folders)
+        }));
+    }
+
+    #[test]
+    fn compare_selected_requires_paired_subfolders_and_skips_the_root() {
         let dir = tempfile::tempdir().unwrap();
         let roots = vec![dir.path().join("left"), dir.path().join("right")];
         for root in &roots {
@@ -3302,9 +3332,16 @@ mod tests {
         tab.sel.set(root);
         assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_none());
         let _ = tab.update(action.clone(), &mut shared, &mut events);
+        assert!(events.is_empty());
         tab.sel.select_all(&tab.visible_ids);
-        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_none());
+        assert!(compare_action(tab.action_items(false, &shared.shortcuts)).is_some());
         let _ = tab.update(action.clone(), &mut shared, &mut events);
+        let folders: Vec<_> = roots.iter().map(|root| root.join("file")).collect();
+        assert!(
+            matches!(events.as_slice(), [Event::Open(Comparison::Folders { paths, .. })]
+            if paths == &folders)
+        );
+        events.clear();
         tab.sel.set(child);
 
         // The row still shows two directories when one disappears from disk.
