@@ -105,6 +105,28 @@ blocks it unless it is signed and notarized. `scripts/test-macos-bundle.sh`
 checks the packaging scripts in an isolated temp directory.
 
 
+Folding unchanged regions
+-------------------------
+
+In **Preferences → Editor → Unchanged Regions**, choose whether to collapse
+unchanged regions by default. Meld starts with folding off. **Context lines**
+keeps 0–100 lines on each side of a change (default: 3). This setting also
+applies when you fold a region manually.
+
+* Use **⊟** to collapse all unchanged regions or **⊞** to expand them.
+  You can assign both actions in **Keyboard Shortcuts**.
+* Choose **Display → Context lines** to adjust the context for this tab only.
+* Click **−** in a pane’s gutter to collapse a region across all panes.
+  Click **+** or the hidden line count to expand it. The arrows reveal five
+  lines from either end. Meld shows the whole region if fewer than three
+  lines would remain hidden.
+
+Meld folds only text that all panes share. Identical files remain expanded.
+Folding does not change the files or the selection. Search and **Go to line**
+reveal hidden targets. If you type or paste at a hidden caret, Meld expands
+the region and applies the edit. Undo restores the previous text.
+
+
 Customizing keyboard shortcuts
 ------------------------------
 

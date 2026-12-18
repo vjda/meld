@@ -21,6 +21,8 @@ pub enum Command {
     GoToLine,
     NextChange,
     PreviousChange,
+    CollapseUnchanged,
+    ExpandUnchanged,
     NextPane,
     PreviousPane,
     OpenExternal,

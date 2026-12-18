@@ -3,18 +3,12 @@
 use std::ops::Range;
 
 use meld_diff::{Differ, MergedChunk};
+use meld_widgets::Fold;
 
 use super::chunks::pair_chunk;
 
 const MIN_LINES: usize = 3;
 const REVEAL_LINES: usize = 5;
-
-/// The full foldable range after context, and the part still hidden.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Fold {
-    pub candidate: Range<usize>,
-    pub hidden: Option<Range<usize>>,
-}
 
 /// A shared region has one length and one hidden range relative to its start.
 #[derive(Debug)]
@@ -114,6 +108,11 @@ impl Folds {
         }
     }
 
+    /// A different file cannot inherit overrides from the previous comparison.
+    pub fn clear(&mut self) {
+        self.regions.clear();
+    }
+
     /// Match overrides by overlap, not by index. A new change can split
     /// an expanded region into two or shift the indices of later regions.
     pub fn recompute(&mut self, differ: &Differ, counts: &[usize], context: usize) {
@@ -185,16 +184,29 @@ impl Folds {
 
     /// Return whether a hidden line became visible in all panes.
     pub fn reveal_line(&mut self, pane: usize, line: usize) -> bool {
+        self.reveal_lines(pane, line..line.saturating_add(1))
+    }
+
+    /// A multiline match may cross several collapsed regions.
+    pub fn reveal_lines(&mut self, pane: usize, lines: Range<usize>) -> bool {
         let i = self
             .regions
-            .partition_point(|r| r.starts[pane] + r.len <= line);
-        if let Some(region) = self.regions.get_mut(i)
-            && region.fold(pane).hidden.is_some_and(|h| h.contains(&line))
-        {
-            region.hidden = None;
-            return true;
+            .partition_point(|r| r.starts[pane] + r.len <= lines.start);
+        let mut changed = false;
+        for region in &mut self.regions[i..] {
+            if region.starts[pane] >= lines.end {
+                break;
+            }
+            if region
+                .fold(pane)
+                .hidden
+                .is_some_and(|h| h.start < lines.end && lines.start < h.end)
+            {
+                region.hidden = None;
+                changed = true;
+            }
         }
-        false
+        changed
     }
 }
 

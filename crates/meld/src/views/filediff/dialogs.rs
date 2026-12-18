@@ -520,6 +520,7 @@ impl FileDiff {
                             .align_y(iced::Alignment::Center)
                             .into()
                     };
+                let (lo, hi) = meld_config::settings::CONTEXT_LINES_RANGE;
                 let body = column![
                     checkbox(o.show_line_numbers)
                         .label(tr!("Show line numbers"))
@@ -533,6 +534,18 @@ impl FileDiff {
                     checkbox(o.wrap)
                         .label(tr!("Text wrapping"))
                         .on_toggle(|_| Message::Act(Act::ToggleWrap)),
+                    row_item(
+                        tr!("Context lines"),
+                        row![
+                            iced::widget::slider(lo..=hi, self.context_lines, |value| {
+                                Message::Act(Act::SetContextLines(value))
+                            }),
+                            text(self.context_lines).size(14).width(32),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center)
+                        .into()
+                    ),
                     ui::separator(false),
                     row_item(
                         tr!("Text encoding"),

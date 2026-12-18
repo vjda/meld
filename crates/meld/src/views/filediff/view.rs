@@ -666,6 +666,21 @@ impl FileDiff {
                 shared.shortcuts.tip(tr!("Delete change"), "delete-change"),
                 s.delete.then_some(act(Act::DeleteChange)),
             ));
+            r = r.push(Space::new().width(8));
+            r = r.push(ui::tool_button(
+                "⊟",
+                shared
+                    .shortcuts
+                    .tip(tr!("Collapse all unchanged regions"), "collapse-unchanged"),
+                Some(act(Act::SetAllCollapsed(true))),
+            ));
+            r = r.push(ui::tool_button(
+                "⊞",
+                shared
+                    .shortcuts
+                    .tip(tr!("Expand all unchanged regions"), "expand-unchanged"),
+                Some(act(Act::SetAllCollapsed(false))),
+            ));
         }
         r = r.push(Space::new().width(8));
         r = r.push(

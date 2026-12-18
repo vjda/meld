@@ -73,6 +73,7 @@ use crate::views::Event;
 use auto_language::Detected;
 use chunks::{CursorDetails, Derived};
 use find::{FindBar, FindMessage};
+use folds::Folds;
 
 pub use io::{LoadFailure, Loaded, SaveFailure, Saved};
 
@@ -103,7 +104,7 @@ pub struct PaneGeometry<'a> {
     /// How far below [`FileDiff::header_height`] the pane's text starts
     /// (a message area above this pane only).
     pub top: f32,
-    /// Visual rows of the lines when they are wrapped.
+    /// Visual rows when lines are wrapped or folded.
     pub wrap: Option<&'a WrapLayout>,
 }
 
@@ -264,7 +265,7 @@ struct Pane {
     /// the chunk highlights; when set, the chunk highlights plus these.
     hover_lines: Vec<std::ops::Range<usize>>,
     hover: Vec<meld_widgets::LineHighlight>,
-    /// Visual rows when wrapping lines.
+    /// Visual rows when wrapping or folding lines.
     wrap: WrapLayout,
     /// Scroll position awaiting the pane's first column report after zoom.
     zoom_scroll: Option<f32>,
@@ -517,6 +518,8 @@ pub enum Act {
     ToggleWhitespace,
     ToggleCurrentLine,
     ToggleWrap,
+    SetAllCollapsed(bool),
+    SetContextLines(i32),
     ToggleReadOnly(usize),
     ChooseEncoding(usize),
     ChooseLanguage(usize),
@@ -622,6 +625,10 @@ pub struct FileDiff {
     wrap_setting: meld_config::WrapMode,
     view_options: ViewOptions,
     settings_view_options: ViewOptions,
+    folds: Folds,
+    context_lines: i32,
+    settings_collapse_unchanged: bool,
+    settings_context_lines: i32,
     highlight_syntax: bool,
     lock_scrolling: bool,
     overwrite: bool,
@@ -704,6 +711,10 @@ impl FileDiff {
             wrap_setting: settings.wrap_mode,
             view_options,
             settings_view_options: view_options,
+            folds: Folds::new(settings.collapse_unchanged),
+            context_lines: settings.context_lines,
+            settings_collapse_unchanged: settings.collapse_unchanged,
+            settings_context_lines: settings.context_lines,
             highlight_syntax: settings.highlight_syntax,
             lock_scrolling: false,
             overwrite: false,
@@ -831,7 +842,7 @@ impl FileDiff {
             line_height: self.metrics.line_height,
             line_count: p.buffer.display_line_count(),
             top: self.banner_height(pane),
-            wrap: p.wrap.is_wrapping().then_some(&p.wrap),
+            wrap: p.wrap.is_projected().then_some(&p.wrap),
         })
     }
 
@@ -870,6 +881,7 @@ impl FileDiff {
     /// Scrolls `pane` so that `line` is centred, syncing the other panes.
     pub fn scroll_to_line(&mut self, pane: usize, line: usize) -> Task<Message> {
         if pane < self.panes.len() {
+            self.reveal_line(pane, line);
             self.center_line(pane, line);
             self.sync_scroll(pane);
             self.ensure_inline_visible();
@@ -1218,6 +1230,8 @@ impl FileDiff {
             Command::FindReplace => Act::FindReplace,
             Command::GoToLine => Act::GoToLine,
             Command::NextChange => Act::NextChange,
+            Command::CollapseUnchanged => Act::SetAllCollapsed(true),
+            Command::ExpandUnchanged => Act::SetAllCollapsed(false),
             Command::PreviousChange => Act::PrevChange,
             Command::NextPane => Act::NextPane,
             Command::PreviousPane => Act::PrevPane,
@@ -1312,6 +1326,19 @@ impl FileDiff {
         if view_options != self.settings_view_options {
             self.settings_view_options = view_options;
             self.view_options = view_options;
+        }
+        // Keep tab-local overrides across unrelated updates (including zoom).
+        let collapse_changed = self.settings_collapse_unchanged != settings.collapse_unchanged;
+        if collapse_changed {
+            self.settings_collapse_unchanged = settings.collapse_unchanged;
+            self.folds.set_all(settings.collapse_unchanged);
+        }
+        if self.settings_context_lines != settings.context_lines {
+            self.settings_context_lines = settings.context_lines;
+            self.context_lines = settings.context_lines;
+            self.recompute_folds();
+        } else if collapse_changed {
+            self.apply_folds();
         }
         self.wrap_setting = settings.wrap_mode;
         self.refresh_wraps(shared.editor_metrics());

@@ -10,8 +10,8 @@ S5. Fold the view, not the document. Preserve editing, selection, cursor, undo/r
 
 ## Tasks
 - T1 | S1–S2 | workers: settings and synchronized fold model | done | settings 7ad1fba (118 lines, medium, not due: under_budget; 71 config and 28 preferences tests passed); model da1714e (340 lines; combined medium, not due: under_budget; 70 filediff tests passed; hook formatting corrected)
-- T2 | S3,S5 | worker: project editor rows and interactions | in progress | commit pending
-- T3 | S1–S5 | worker: connect tabs, commands, maps, search, editing and documentation | pending | commit pending
+- T2 | S3,S5 | worker: project editor rows and interactions | done | b572882 + 2035367 (632 lines; high, high_risk, approved review-7d42cd2d114f5abb; 86 passed, 5 ignored; isolated Rust manifest unavailable, project tests passed)
+- T3 | S1–S5 | worker: connect tabs, commands, maps, search, editing and documentation | in progress | commit pending
 
 ## Log
 L1. quiero implementar en el glutter de la vista de comparación de texto la posibilidad de colapsar/ampliar secciones del diff que no tengan cambios. La experiencia que busco es similar a como ya lo hacen otros editores de diff como vscode, idea, etc. Sí que me gustaría tener la posibilidad de configurar los defaults para:

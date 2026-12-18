@@ -1,4 +1,8 @@
+use super::super::{
+    Act, Action, Command, FileComparison, FileDiff, FindMessage, Message, Shared, TextBuffer, io,
+};
 use super::*;
+use meld_widgets::{EditAction, Position};
 
 fn lines(count: usize) -> Vec<String> {
     (0..count).map(|i| i.to_string()).collect()
@@ -132,4 +136,247 @@ fn manual_expansion_survives_a_new_change_splitting_the_run() {
     assert_eq!(hidden(&folds, 1), [0..5]);
     folds.set_all(true);
     assert_eq!(hidden(&folds, 1), [0..5, 10..14, 19..32]);
+}
+
+/// Deliver an initial comparison as the file loader does, without disk I/O.
+fn comparison(n: usize, collapsed: bool) -> (FileDiff, Shared) {
+    let mut shared = Shared::for_test();
+    shared.settings.collapse_unchanged = collapsed;
+    let mut diff = FileDiff::with_panes(n, &shared);
+    let mut buffers = Vec::new();
+    for (i, pane) in diff.panes.iter_mut().enumerate() {
+        let mut text = lines(50);
+        if i == 0 {
+            text[20] = "changed".into();
+        }
+        buffers.push(TextBuffer::from_text(&text.join("\n")));
+        pane.buffer.set_lines(text);
+    }
+    let (cmp, _) = FileComparison::new_cancellable(buffers, vec![], false, &|| false).unwrap();
+    let done = io::DiffDone {
+        kind: io::DiffKind::Initial,
+        comparison: Box::new(cmp),
+        languages: None,
+        self_compare: None,
+    };
+    let _ = diff.update(
+        Message::Diffed(0, Ok(Box::new(done))),
+        &mut shared,
+        &mut vec![],
+    );
+    (diff, shared)
+}
+
+#[test]
+fn gutter_and_bar_actions_preserve_cursor_and_synchronize_three_panes() {
+    let (mut diff, mut shared) = comparison(3, false);
+    let cursor = diff.cursor_line();
+    assert_eq!(cursor, Some((1, 20)));
+    for (action, expected) in [
+        (Action::ToggleFold(0), Some(0..17)),
+        (
+            Action::RevealFold {
+                index: 0,
+                from_start: true,
+            },
+            Some(5..17),
+        ),
+        (
+            Action::RevealFold {
+                index: 0,
+                from_start: false,
+            },
+            Some(5..12),
+        ),
+        (Action::ToggleFold(0), None),
+    ] {
+        let _ = diff.update(Message::Pane(2, action), &mut shared, &mut vec![]);
+        assert_eq!(diff.cursor_line(), cursor);
+        for p in &diff.panes {
+            assert_eq!(p.wrap.folds()[0].hidden, expected);
+            assert_eq!(p.wrap.folds()[1].hidden, None);
+        }
+        assert!(diff.unsaved().is_empty());
+    }
+}
+
+#[test]
+fn fold_shortcuts_keep_the_fractional_scroll_anchor_and_leave_other_tabs_alone() {
+    use crate::command::{Bindings, Context};
+    use iced::keyboard::{Key, Modifiers, key::Named};
+    let (mut diff, mut shared) = comparison(2, false);
+    let (other, _) = comparison(2, false);
+    let keys = Bindings::load(
+        &[
+            ("collapse-unchanged".into(), vec!["F6".into()]),
+            ("expand-unchanged".into(), vec!["F7".into()]),
+        ]
+        .into(),
+    );
+    let lh = diff.pane_geometry(0).unwrap().line_height;
+    for i in 0..2 {
+        let _ = diff.update(
+            Message::Pane(i, Action::Resized(iced::Size::new(200.0, lh * 4.0))),
+            &mut shared,
+            &mut vec![],
+        );
+    }
+    let _ = diff.update(
+        Message::Pane(
+            0,
+            Action::Scrolled {
+                x: 7.0,
+                y: lh * 18.0 + 0.5,
+            },
+        ),
+        &mut shared,
+        &mut vec![],
+    );
+    for (key, collapsed) in [(Named::F6, true), (Named::F7, false)] {
+        let resolve = |scope| keys.resolve(scope, &Key::Named(key), Modifiers::empty());
+        assert_eq!(resolve(Context::Folder), None);
+        let command = resolve(Context::File).unwrap();
+        assert_eq!(resolve(Context::GitDiff), Some(command));
+        let mut events = vec![];
+        let _ = diff.command(command, &mut shared, &mut events);
+        let g = diff.pane_geometry(0).unwrap();
+        assert_eq!(g.wrap.is_some(), collapsed);
+        assert_eq!(g.line_y(18), -0.5);
+        assert_eq!(diff.panes[0].scroll.x, 7.0);
+        assert!(events.is_empty());
+        assert!(!shared.settings.collapse_unchanged);
+        assert!(other.pane_geometry(0).unwrap().wrap.is_none());
+    }
+}
+
+#[test]
+fn temporary_context_survives_unrelated_settings_until_the_preference_changes() {
+    let (mut diff, mut shared) = comparison(2, false);
+    let mut events = vec![];
+    let _ = diff.update(
+        Message::Act(Act::SetContextLines(0)),
+        &mut shared,
+        &mut events,
+    );
+    let _ = diff.command(Command::CollapseUnchanged, &mut shared, &mut events);
+    assert!(events.is_empty());
+    assert_eq!(shared.settings.context_lines, 3);
+    shared.settings.show_line_numbers = !shared.settings.show_line_numbers;
+    let _ = diff.settings_changed(&shared);
+    assert_eq!(diff.panes[1].wrap.folds()[0].hidden, Some(0..20));
+    shared.settings.context_lines = 5;
+    let _ = diff.settings_changed(&shared);
+    assert_eq!(diff.panes[1].wrap.folds()[0].hidden, Some(0..15));
+    let _ = diff.update(
+        Message::Act(Act::SetContextLines(100)),
+        &mut shared,
+        &mut events,
+    );
+    assert!(diff.panes[1].wrap.folds().is_empty());
+    assert_eq!(shared.settings.context_lines, 5);
+}
+
+#[test]
+fn paste_replaces_a_folded_selection_once_and_undo_restores_the_text() {
+    let (mut diff, mut shared) = comparison(2, false);
+    for message in [
+        Message::Find(FindMessage::Text("42".into())),
+        Message::Act(Act::SetAllCollapsed(true)),
+    ] {
+        let _ = diff.update(message, &mut shared, &mut vec![]);
+    }
+    assert_eq!(diff.panes[1].buffer.selected_text().as_deref(), Some("42"));
+    assert!(diff.panes[1].wrap.hidden_range(42).is_some());
+    let _ = diff.update(
+        Message::Paste(1, Some("replacement".into())),
+        &mut shared,
+        &mut vec![],
+    );
+    assert_eq!(diff.panes[1].buffer.line(42), "replacement");
+    assert!(diff.panes[1].buffer.selection().is_none());
+    assert!(diff.panes[1].wrap.hidden_range(42).is_none());
+    let _ = diff.command(Command::Undo, &mut shared, &mut vec![]);
+    assert_eq!(diff.panes[1].buffer.lines(), lines(50));
+    assert!(diff.unsaved().is_empty());
+}
+
+#[test]
+fn search_and_go_to_line_reveal_targets_before_centering() {
+    let (mut diff, mut shared) = comparison(2, true);
+    assert_eq!(diff.panes[0].wrap.folds()[1].hidden, Some(24..50));
+    let _ = diff.update(
+        Message::Find(FindMessage::Text("42".into())),
+        &mut shared,
+        &mut vec![],
+    );
+    assert_eq!(diff.panes[1].buffer.selected_text().as_deref(), Some("42"));
+    assert_eq!(diff.panes[0].wrap.folds()[1].hidden, None);
+    assert_eq!(diff.panes[0].wrap.folds()[0].hidden, Some(0..17));
+    let _ = diff.command(Command::GoToLine, &mut shared, &mut vec![]);
+    let _ = diff.update(Message::GoToLine("8".into()), &mut shared, &mut vec![]);
+    assert_eq!(diff.cursor_line(), Some((1, 7)));
+    assert!(diff.pane_geometry(0).unwrap().wrap.is_none());
+}
+
+#[test]
+fn first_input_at_a_hidden_caret_reveals_and_edits_exactly_once() {
+    for (input, expected) in [
+        (
+            Message::Pane(1, Action::Edit(EditAction::Insert('x'))),
+            "x6",
+        ),
+        (Message::Paste(1, Some("paste".into())), "paste6"),
+    ] {
+        let (mut diff, mut shared) = comparison(2, false);
+        let pos = Position::new(6, 0);
+        for action in [Action::Click(pos), Action::ToggleFold(0)] {
+            let _ = diff.update(Message::Pane(1, action), &mut shared, &mut vec![]);
+        }
+        assert_eq!(diff.panes[1].buffer.cursor(), pos);
+        assert!(diff.panes[1].wrap.hidden_range(6).is_some());
+        let _ = diff.update(input, &mut shared, &mut vec![]);
+        assert_eq!(diff.panes[1].buffer.line(6), expected);
+        assert!(diff.panes.iter().all(|p| p.wrap.hidden_range(6).is_none()));
+        let _ = diff.command(Command::Undo, &mut shared, &mut vec![]);
+        assert_eq!(diff.panes[1].buffer.lines(), lines(50));
+        assert_eq!(diff.panes[1].buffer.cursor(), pos);
+        assert!(diff.unsaved().is_empty());
+        assert!(diff.panes[1].wrap.hidden_range(6).is_none());
+        let _ = diff.command(Command::Redo, &mut shared, &mut vec![]);
+        assert_eq!(diff.panes[1].buffer.line(6), expected);
+    }
+}
+
+#[test]
+fn shrinking_to_one_line_discards_the_fold_at_eof_and_undo_restores_the_text() {
+    let (mut diff, mut shared) = comparison(2, true);
+    assert!(diff.panes[1].wrap.hidden_range(49).is_some());
+    let _ = diff.update(
+        Message::Pane(1, Action::SelectAll),
+        &mut shared,
+        &mut vec![],
+    );
+    assert_eq!(
+        diff.panes[1].buffer.selected_text(),
+        Some(lines(50).join("\n"))
+    );
+    let _ = diff.update(
+        Message::Paste(1, Some("single".into())),
+        &mut shared,
+        &mut vec![],
+    );
+    assert_eq!(diff.panes[1].buffer.lines(), ["single"]);
+    let g = diff.pane_geometry(1).unwrap();
+    assert_eq!(g.line_count, 1);
+    assert_eq!(g.line_y(1) - g.line_y(0), g.line_height);
+    assert!(g.wrap.is_none());
+    assert!(diff.panes.iter().all(|p| p.wrap.folds().is_empty()));
+    let _ = diff.command(Command::Undo, &mut shared, &mut vec![]);
+    assert_eq!(diff.panes[1].buffer.lines(), lines(50));
+    // Undo restores the end of the old selection, not the current change.
+    let _ = diff.command(Command::PreviousChange, &mut shared, &mut vec![]);
+    assert_eq!(diff.cursor_line(), Some((1, 20)));
+    let _ = diff.command(Command::PullLeft, &mut shared, &mut vec![]);
+    assert_eq!(diff.panes[1].buffer.lines(), diff.panes[0].buffer.lines());
+    assert!(diff.panes.iter().all(|p| p.wrap.folds().is_empty()));
 }

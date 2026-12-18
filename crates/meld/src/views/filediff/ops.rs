@@ -34,6 +34,14 @@ impl FileDiff {
             return Task::none();
         }
         match action {
+            Action::ToggleFold(index) => {
+                self.folds.toggle(index);
+                self.apply_folds();
+            }
+            Action::RevealFold { index, from_start } => {
+                self.folds.reveal_more(index, from_start);
+                self.apply_folds();
+            }
             Action::Scrolled { x, y } => {
                 self.panes[pane].scroll = iced::Vector::new(x, y);
                 self.sync_scroll(pane);
@@ -90,6 +98,18 @@ impl FileDiff {
                     return Task::none();
                 }
                 self.popup = None;
+                // Reveal a hidden caret or selection before applying the same
+                // edit normally. Leave selections spanning a bar intact.
+                let p = &self.panes[pane];
+                let line = p.buffer.cursor().line;
+                if let Some(hidden) = p.wrap.hidden_range(line)
+                    && p.buffer
+                        .selection()
+                        .is_none_or(|(s, e)| hidden.contains(&s.line) && hidden.contains(&e.line))
+                {
+                    self.reveal_line(pane, line);
+                    self.ensure_line_visible(pane, line);
+                }
                 let buffer = &mut self.panes[pane].buffer;
                 if self.overwrite
                     && matches!(edit, EditAction::Insert(_))
@@ -110,9 +130,14 @@ impl FileDiff {
             }
             other => {
                 self.popup = None;
+                let moving = matches!(other, Action::Move(_) | Action::Select(_));
                 let before = self.panes[pane].buffer.line_count().max(1);
                 if let Some(edit) = self.panes[pane].buffer.perform(other) {
                     self.record_user_edit(pane, edit, before);
+                }
+                if moving {
+                    // Character, word and document motions use real lines.
+                    self.reveal_line(pane, self.panes[pane].buffer.cursor().line);
                 }
                 self.focused = Some(pane);
                 self.last_focused = Some(pane);
@@ -230,6 +255,7 @@ impl FileDiff {
             self.cursor = CursorDetails::locate(cmp.differ(), pane, line);
         }
         self.derived = Derived::build(cmp.differ(), n, self.cursor.chunk);
+        self.recompute_folds();
         let built = started.elapsed();
         self.invalidate_inline();
         let inline = started.elapsed();
@@ -756,6 +782,44 @@ impl FileDiff {
 
     // ----- Navigation and scrolling -----
 
+    pub(super) fn recompute_folds(&mut self) {
+        // During loading the previous comparison no longer describes the panes.
+        if self
+            .panes
+            .iter()
+            .any(|p| p.pending.is_some() || p.file.state == super::LoadState::Loading)
+        {
+            return;
+        }
+        if let Some(cmp) = &self.cmp {
+            let counts: Vec<_> = self
+                .panes
+                .iter()
+                .map(|p| p.buffer.display_line_count())
+                .collect();
+            self.folds
+                .recompute(cmp.differ(), &counts, self.context_lines as usize);
+            self.apply_folds();
+        }
+    }
+
+    /// Install fresh ranges before updating any row table or measuring a
+    /// navigation target, including after edits that shortened the buffer.
+    pub(super) fn apply_folds(&mut self) {
+        for i in 0..self.panes.len() {
+            let folds = self.folds.pane(i).collect();
+            self.relayout(i, self.metrics.line_height, true, |layout| {
+                layout.set_folds(folds)
+            });
+        }
+    }
+
+    pub(super) fn reveal_line(&mut self, pane: usize, line: usize) {
+        if self.folds.reveal_line(pane, line) {
+            self.apply_folds();
+        }
+    }
+
     fn geometry(&self, pane: usize) -> ScrollGeometry<'_> {
         let p = &self.panes[pane];
         ScrollGeometry {
@@ -792,20 +856,19 @@ impl FileDiff {
         self.metrics = metrics;
     }
 
-    /// Keeps the line and fraction at the top of the view when wrapping or
-    /// line height changes.
+    /// Keep the top line stable when folding, wrapping or changing line height.
     fn relayout(
         &mut self,
         pane: usize,
         lh: f32,
-        after_zoom: bool,
+        keep_fraction: bool,
         change: impl FnOnce(&mut WrapLayout),
     ) {
         let old_lh = self.metrics.line_height;
         let height_changed = old_lh != lh;
         let p = &mut self.panes[pane];
         let count = p.buffer.display_line_count();
-        let anchor_count = if height_changed {
+        let anchor_count = if height_changed || keep_fraction {
             count + OVERSCROLL_LINES
         } else {
             count
@@ -813,7 +876,8 @@ impl FileDiff {
         let (line, frac) = p.wrap.line_at_y(p.scroll.y, old_lh, anchor_count);
         change(&mut p.wrap);
         if p.wrap.update(&p.buffer) || height_changed {
-            let y = p.wrap.y_for_line(line, lh) + frac * p.wrap.line_height(line, lh);
+            // An anchor inside a newly collapsed range follows the bar.
+            let y = p.wrap.y_for_line(line, lh) + frac * p.wrap.line_height(line, lh).max(lh);
             let viewport = if p.viewport.height > 0.0 {
                 p.viewport.height
             } else {
@@ -821,7 +885,7 @@ impl FileDiff {
             };
             let max = (p.wrap.content_height(count, lh, OVERSCROLL_LINES) - viewport).max(0.0);
             let y = y.clamp(0.0, max);
-            p.scroll.y = if height_changed || after_zoom {
+            p.scroll.y = if height_changed || keep_fraction {
                 y
             } else {
                 y.floor()
@@ -984,6 +1048,13 @@ impl FileDiff {
         self.panes[pane].scroll.y = y.floor();
     }
 
+    fn ensure_line_visible(&mut self, pane: usize, line: usize) {
+        if !self.line_visible(pane, line) {
+            self.center_line(pane, line);
+            self.sync_scroll(pane);
+        }
+    }
+
     fn line_visible(&self, pane: usize, line: usize) -> bool {
         let g = self.geometry(pane);
         let top = self.panes[pane].wrap.y_for_line(line, g.line_height);
@@ -1091,10 +1162,8 @@ impl FileDiff {
         self.panes[pane]
             .buffer
             .set_cursor(WPos::new(line, 0), false);
-        if !self.line_visible(pane, line) {
-            self.center_line(pane, line);
-            self.sync_scroll(pane);
-        }
+        self.reveal_line(pane, line);
+        self.ensure_line_visible(pane, line);
         self.last_focused = Some(pane);
         self.update_cursor(pane, true);
         if focus {
@@ -1190,11 +1259,11 @@ impl FileDiff {
         match find::search(&re, lines, from, backwards, self.find.regex) {
             Some(((s, e), wrapped)) => {
                 self.find.wrapped = wrapped;
-                self.panes[pane].buffer.select(s, e);
-                if !self.line_visible(pane, s.line) {
-                    self.center_line(pane, s.line);
-                    self.sync_scroll(pane);
+                if self.folds.reveal_lines(pane, s.line..e.line + 1) {
+                    self.apply_folds();
                 }
+                self.panes[pane].buffer.select(s, e);
+                self.ensure_line_visible(pane, s.line);
                 self.update_cursor(pane, false);
                 true
             }
@@ -1328,7 +1397,10 @@ impl FileDiff {
         self.go_to = Some((pane, text.clone()));
         if let Ok(line) = text.parse::<usize>() {
             let line = line.saturating_sub(1);
-            if self.cursor.pane != Some(pane) || self.cursor.line != Some(line) {
+            if self.cursor.pane != Some(pane)
+                || self.cursor.line != Some(line)
+                || self.panes[pane].wrap.hidden_range(line).is_some()
+            {
                 return self.move_cursor(pane, line, false);
             }
         }
@@ -1568,6 +1640,15 @@ impl FileDiff {
             }
             Act::ToggleCurrentLine => {
                 self.view_options.highlight_current_line = !self.view_options.highlight_current_line
+            }
+            Act::SetAllCollapsed(collapsed) => {
+                self.folds.set_all(collapsed);
+                self.apply_folds();
+            }
+            Act::SetContextLines(context) => {
+                let (lo, hi) = meld_config::settings::CONTEXT_LINES_RANGE;
+                self.context_lines = context.clamp(lo, hi);
+                self.recompute_folds();
             }
             Act::ToggleWrap => {
                 self.view_options.wrap = !self.view_options.wrap;
