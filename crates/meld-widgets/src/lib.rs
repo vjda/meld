@@ -20,7 +20,7 @@
 //!   `show_line_numbers`, `show_whitespace`, `highlight_current_line`,
 //!   `overscroll_lines`, `wrap`, `dimmed`, `search_matches`, `flashes`,
 //!   `id`), [`Metrics`], `content_height`, `max_scroll_y`, `visible_lines`.
-//! - [`wrap`]: [`WrapMode`], [`WrapLayout`] (visual rows per line and the
+//! - [`wrap`]: [`WrapMode`], [`Fold`], [`WrapLayout`] (visual rows per line and the
 //!   line ↔ y mapping every widget below accepts via `.wrap(..)`),
 //!   [`wrap_line`].
 //! - [`link_map`]: [`LinkMap`] canvas between two panes; wheel scrolling
@@ -45,8 +45,9 @@
 //!   linked scrolling.
 //!
 //! Wiring: the application owns one `Buffer`, `Highlighter` and scroll
-//! offset per pane (and a `WrapLayout` when wrapping lines, updated on
-//! `Action::WrapColumns` and after edits). On `Action::Scrolled { x, y }` from pane *i* it stores
+//! offset per pane. Update the `WrapLayout` after edits, `Action::WrapColumns`,
+//! and fold changes (`Action::ToggleFold` and `Action::RevealFold`).
+//! On `Action::Scrolled { x, y }` from pane *i* it stores
 //! the offsets, then computes the other panes' offsets with
 //! [`sync_scroll`] and passes them all back via `.scroll(..)`. The same
 //! offsets and [`Metrics::line_height`] feed the link maps, action gutters
@@ -77,4 +78,4 @@ pub use link_map::{LinkMap, link_map};
 pub use scroll_sync::{ScrollGeometry, calc_syncpoint, sync_scroll};
 pub use style::{ChunkColor, ChunkColors, PaneStyle, TextStyle};
 pub use text_pane::{Metrics, TextPane, text_pane};
-pub use wrap::{WrapLayout, WrapMode, wrap_line};
+pub use wrap::{Fold, WrapLayout, WrapMode, wrap_line};

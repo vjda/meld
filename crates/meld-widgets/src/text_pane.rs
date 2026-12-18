@@ -27,9 +27,15 @@
 //! to the link maps, gutters, chunk maps and [`crate::scroll_sync`] so
 //! everything stays aligned.
 //!
+//! Fold candidates in the layout add gutter controls. A hidden range
+//! occupies one clickable row. Handle [`Action::ToggleFold`] and
+//! [`Action::RevealFold`] in the application, not the document.
+//!
 //! Key presses the pane does not act on (Command/Ctrl+S, Command/Ctrl+Z,
 //! Alt+arrows, F-keys, Escape, ...) are left uncaptured so that
 //! `iced::keyboard::listen()` sees them.
+
+mod folds;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -57,7 +63,7 @@ use crate::buffer::{char_len, column_for_display};
 use crate::chunk::{InlineHighlight, LineFlash, LineHighlight};
 use crate::highlight::Highlighter;
 use crate::style::{PaneStyle, TextStyle};
-use crate::wrap::{WrapLayout, wrap_line};
+use crate::wrap::{WrapLayout, or_identity, wrap_line};
 
 /// Text size and line height in logical pixels. Use the same metrics for
 /// the panes, link maps and gutters so that they line up.
@@ -264,8 +270,8 @@ impl<'a, Message> TextPane<'a, Message> {
         self
     }
 
-    /// Wraps lines with `layout` (see the module docs). The pane asks for
-    /// the layout's width with [`Action::WrapColumns`].
+    /// Projects wrapped lines and folds using `layout`. Only wrapping
+    /// requests the layout's width with [`Action::WrapColumns`].
     pub fn wrap(mut self, layout: &'a WrapLayout) -> Self {
         self.wrap = Some(layout);
         self
@@ -448,6 +454,11 @@ impl Geometry<'_> {
         self.bounds.y + self.wrap.y_for_line(line, self.lh) - self.scroll.y
     }
 
+    fn row_at(&self, point: Point) -> (usize, usize) {
+        let y = point.y - self.bounds.y + self.scroll.y;
+        self.wrap.line_at_row((y / self.lh) as usize)
+    }
+
     /// Top of row `row` of `line`.
     fn row_y(&self, line: usize, row: usize) -> f32 {
         self.line_y(line) + row as f32 * self.lh
@@ -459,19 +470,20 @@ impl<'a, Message> TextPane<'a, Message> {
         self.wrap.is_some_and(WrapLayout::is_wrapping)
     }
 
-    fn rows_layout(&self) -> &'a WrapLayout {
-        match self.wrap {
-            Some(w) if w.is_wrapping() => w,
-            _ => WrapLayout::identity(),
+    fn fold_width(&self) -> f32 {
+        if self.wrap.is_some_and(|w| !w.folds().is_empty()) {
+            self.metrics.line_height
+        } else {
+            0.0
         }
     }
 
     fn gutter_width(&self, cw: f32) -> f32 {
         if !self.show_line_numbers {
-            return 0.0;
+            return self.fold_width();
         }
         let digits = digits(self.buffer.line_count().max(99));
-        digits as f32 * cw + 2.0 * GUTTER_PAD + 2.0
+        digits as f32 * cw + 2.0 * GUTTER_PAD + 2.0 + self.fold_width()
     }
 
     fn geometry(&self, bounds: Rectangle, cw: f32) -> Geometry<'a> {
@@ -495,7 +507,7 @@ impl<'a, Message> TextPane<'a, Message> {
             lh: self.metrics.line_height,
             cw,
             scroll,
-            wrap: self.rows_layout(),
+            wrap: or_identity(self.wrap),
         }
     }
 
@@ -862,9 +874,21 @@ impl<'a, Message> TextPane<'a, Message> {
         if y < 0.0 {
             return Position::new(0, 0);
         }
-        let (line, row) = g.wrap.line_at_row((y / g.lh).floor() as usize);
+        let (line, row) = g.row_at(point);
         if line >= self.buffer.line_count() {
             return self.buffer.end_position();
+        }
+        // A drag crossing a bar selects the whole hidden range.
+        if let Some(h) = g.wrap.hidden_range(line) {
+            let anchor = self.buffer.anchor().unwrap_or(self.buffer.cursor());
+            if anchor.line < h.start {
+                return if h.end >= self.buffer.line_count() {
+                    self.buffer.end_position()
+                } else {
+                    Position::new(h.end, 0)
+                };
+            }
+            return Position::new(h.start, 0);
         }
         Position::new(line, self.column_at(cache, g, line, row, point.x))
     }
@@ -877,6 +901,9 @@ impl<'a, Message> TextPane<'a, Message> {
         g: &Geometry<'_>,
     ) -> (usize, f32) {
         let c = self.buffer.cursor();
+        if g.wrap.hidden_range(c.line).is_some() {
+            return (0, 0.0);
+        }
         let key = self.ensure_line(cache, c.line);
         let layout = &cache.entries[&key].layout;
         let k = layout.row_of(c.column);
@@ -953,15 +980,34 @@ impl<'a, Message> TextPane<'a, Message> {
             Some((p, gx)) if p == c => gx,
             _ => x,
         };
-        let row = (g.wrap.rows_before(c.line) + k) as isize + delta;
-        if row < 0 {
-            return (Position::new(0, 0), goal);
-        }
+        let current = g.wrap.hidden_range(c.line).map_or(c.line, |h| h.start);
+        let mut row = (g.wrap.rows_before(current) + k) as isize + delta;
         let total = g.wrap.total_rows(self.buffer.line_count()) as isize;
-        if row >= total {
-            return (self.buffer.end_position(), goal);
-        }
-        let (line, k2) = g.wrap.line_at_row(row as usize);
+        // A bar is not a cursor stop. Skip it in the motion direction.
+        // At a folded file edge, stop at the nearest visible text instead.
+        let mut step = delta.signum();
+        let (line, k2) = loop {
+            if row < 0 || row >= total {
+                let edge = if row < 0 {
+                    Position::default()
+                } else {
+                    self.buffer.end_position()
+                };
+                if g.wrap.hidden_range(edge.line).is_none() {
+                    return (edge, goal);
+                }
+                if step != delta.signum() {
+                    return (c, goal);
+                }
+                row = row.clamp(0, total - 1);
+                step = -step;
+            }
+            let target = g.wrap.line_at_row(row as usize);
+            if g.wrap.hidden_range(target.0).is_none() {
+                break target;
+            }
+            row += step;
+        };
         let column = self.column_at(cache, g, line, k2, g.origin_x + goal);
         (Position::new(line, column), goal)
     }
@@ -1026,8 +1072,8 @@ impl<'a, Message> TextPane<'a, Message> {
         }
 
         use key::Named;
-        // Up/down by visual row when wrapping.
-        if self.wrapping()
+        // Up/down by visual row when wrapping or folding.
+        if g.wrap.is_projected()
             && !ctrl
             && let keyboard::Key::Named(
                 named @ (Named::ArrowUp | Named::ArrowDown | Named::PageUp | Named::PageDown),
@@ -1375,12 +1421,22 @@ where
                 if !was_focused {
                     self.publish(shell, Action::Focused(true));
                 }
+                let scrollbar = self.hscrollbar(&g).filter(|(track, _)| track.contains(pos));
+                if scrollbar.is_none()
+                    && let Some(action) = g.fold_action(pos)
+                {
+                    if *button == mouse::Button::Left {
+                        state.last_click = None;
+                        state.drag = None;
+                        self.publish(shell, action);
+                    }
+                    shell.capture_event();
+                    return;
+                }
                 let cache = state.cache.get_mut();
                 match button {
                     mouse::Button::Left => {
-                        if let Some((track, thumb)) = self.hscrollbar(&g)
-                            && track.contains(pos)
-                        {
+                        if let Some((_, thumb)) = scrollbar {
                             if !thumb.contains(pos) {
                                 // Page towards the click.
                                 let page = g.text.width * 0.9;
@@ -1451,11 +1507,14 @@ where
                 }
                 Some(Drag::Gutter) => {
                     let mut p = self.position_at(state.cache.get_mut(), &g, *position);
-                    p.column = 0;
-                    if p.line + 1 < self.buffer.line_count()
-                        && self.buffer.anchor().is_some_and(|a| a.line <= p.line)
-                    {
-                        p.line += 1;
+                    // position_at already chose the selection boundary on a bar.
+                    if g.wrap.hidden_range(g.row_at(*position).0).is_none() {
+                        p.column = 0;
+                        if p.line + 1 < self.buffer.line_count()
+                            && self.buffer.anchor().is_some_and(|a| a.line <= p.line)
+                        {
+                            p.line += 1;
+                        }
                     }
                     self.publish(shell, Action::ExtendTo(p));
                 }
@@ -1557,7 +1616,11 @@ where
         let g = self.geometry(layout.bounds(), cw);
         match cursor.position_over(layout.bounds()) {
             Some(p) if self.on_action.is_some() => {
-                if self.hscrollbar(&g).is_some_and(|(t, _)| t.contains(p)) || g.gutter.contains(p) {
+                if self.hscrollbar(&g).is_some_and(|(t, _)| t.contains(p)) {
+                    mouse::Interaction::Idle
+                } else if g.fold_action(p).is_some() {
+                    mouse::Interaction::Pointer
+                } else if g.gutter.contains(p) {
                     mouse::Interaction::Idle
                 } else {
                     mouse::Interaction::Text
@@ -1701,11 +1764,13 @@ where
                     renderer.fill_quad(quad(r), f.color);
                 }
             }
+            self.draw_folds(renderer, &g, vis.clone(), clip);
         });
 
-        // Make sure all visible lines are shaped.
-        let keys: Vec<(usize, u64)> = vis
-            .clone()
+        // Skip hidden lines before shaping or caching their text.
+        let keys: Vec<(usize, u64)> = g
+            .wrap
+            .text_lines(vis.clone())
             .filter(|l| *l < line_count)
             .map(|l| (l, self.ensure_line(&mut guard, l)))
             .collect();
@@ -1855,7 +1920,7 @@ where
             });
         }
 
-        if g.gutter.width > 0.0
+        if self.show_line_numbers
             && let Some(gutter_clip) = g.gutter.intersection(&clip)
         {
             renderer.with_layer(gutter_clip, |renderer| {
@@ -1863,8 +1928,8 @@ where
                     weight: iced::font::Weight::Bold,
                     ..self.font
                 };
-                let right = g.gutter.x + g.gutter.width - GUTTER_PAD - 2.0;
-                for line in vis.clone() {
+                let right = g.gutter.x + g.gutter.width - self.fold_width() - GUTTER_PAD - 2.0;
+                for line in g.wrap.text_lines(vis.clone()) {
                     let label = (line + 1).to_string();
                     let w = label.len() as f32 * g.cw;
                     let color = if line == cursor_pos.line {
@@ -1914,7 +1979,7 @@ where
 
         // Evict stale shaped lines.
         let frame = guard.frame;
-        let limit = 4 * (vis.len() + 16);
+        let limit = 4 * (keys.len() + 16);
         if guard.entries.len() > limit {
             guard.entries.retain(|_, e| e.last_used + 2 >= frame);
         }
@@ -2594,6 +2659,149 @@ mod tests {
         assert!(captured);
         assert_eq!(actions, vec![Action::Edit(EditAction::Insert('a'))]);
         assert_eq!(buffer.lines(), &["alpha", "abeta"]);
+    }
+
+    #[test]
+    fn fold_controls_keep_shared_indices_and_leave_the_selection_intact() {
+        let renderer = renderer();
+        let style = PaneStyle::default();
+        let mut b = Buffer::from_text("a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
+        b.select(Position::new(1, 0), Position::new(8, 1));
+        let before = snapshot(&b);
+        let mut w = WrapLayout::default();
+        w.set_folds(vec![
+            crate::Fold {
+                candidate: 1..4,
+                hidden: None,
+            },
+            crate::Fold {
+                candidate: 4..9,
+                hidden: Some(5..8),
+            },
+        ]);
+        w.update(&b);
+        let mut pane = text_pane(&b, &style)
+            .show_line_numbers(false)
+            .wrap(&w)
+            .scroll(Vector::new(8.0, 19.0))
+            .on_action(|a| a);
+        let widget: &mut dyn Widget<Action, iced::Theme, iced::Renderer> = &mut pane;
+        let mut tree = Tree::new(&*widget);
+        let node = layout::Node::new(Size::new(400.0, 200.0));
+        let mut clicks = vec![];
+        for (x, y) in [
+            (8.0, 9.0),
+            (8.0, 85.0),
+            (25.0, 85.0),
+            (200.0, 85.0),
+            (390.0, 85.0),
+        ] {
+            let mut shell = Shell::new(&mut clicks);
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(x, y)),
+                &renderer,
+                &mut clipboard(),
+                &mut shell,
+                &Rectangle::with_size(node.size()),
+            );
+            assert!(shell.is_event_captured());
+        }
+        drop(pane);
+        assert_eq!(
+            clicks,
+            vec![
+                Action::Focused(true),
+                Action::ToggleFold(0),
+                Action::ToggleFold(1),
+                Action::RevealFold {
+                    index: 1,
+                    from_start: true
+                },
+                Action::ToggleFold(1),
+                Action::RevealFold {
+                    index: 1,
+                    from_start: false
+                },
+            ]
+        );
+        for action in clicks {
+            assert_eq!(b.perform(action), None);
+        }
+        assert_eq!(snapshot(&b), before);
+    }
+
+    #[test]
+    fn gutter_drag_over_bar_selects_through_fold_not_next_line() {
+        let renderer = renderer();
+        let style = PaneStyle::default();
+        let mut b = Buffer::from_text("a\nb\nc\nd\ne\nf");
+        b.select(Position::default(), Position::new(1, 0));
+        let mut w = WrapLayout::default();
+        w.set_folds(vec![crate::Fold {
+            candidate: 1..4,
+            hidden: Some(1..4),
+        }]);
+        w.update(&b);
+        let mut pane = text_pane(&b, &style).wrap(&w).on_action(|a| a);
+        let widget: &mut dyn Widget<Action, iced::Theme, iced::Renderer> = &mut pane;
+        let mut tree = Tree::new(&*widget);
+        let node = layout::Node::new(Size::new(400.0, 200.0));
+        let mut actions = vec![];
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::CursorMoved {
+                position: Point::new(4.0, 25.0),
+            },
+        ] {
+            widget.update(
+                &mut tree,
+                &Event::Mouse(event),
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(4.0, 5.0)),
+                &renderer,
+                &mut clipboard(),
+                &mut Shell::new(&mut actions),
+                &Rectangle::with_size(node.size()),
+            );
+        }
+        drop(pane);
+        for action in actions {
+            b.perform(action);
+        }
+        assert_eq!(b.selected_text().as_deref(), Some("a\nb\nc\nd\n"));
+    }
+
+    #[test]
+    fn folded_navigation_and_hit_testing_skip_hidden_text() {
+        let style = PaneStyle::default();
+        let mut b = Buffer::from_text("abcd\n1\n2\n3\nefgh");
+        b.set_cursor(Position::new(0, 2), false);
+        let mut w = WrapLayout::default();
+        w.set_folds(vec![crate::Fold {
+            candidate: 1..4,
+            hidden: Some(1..4),
+        }]);
+        for mode in [crate::WrapMode::None, crate::WrapMode::Char] {
+            w.set_mode(mode);
+            w.set_columns(2);
+            w.update(&b);
+            let pane = text_pane::<Action>(&b, &style)
+                .wrap(&w)
+                .scroll(Vector::new(8.0, 0.0));
+            let g = pane.geometry(Rectangle::with_size(Size::new(400.0, 200.0)), 8.0);
+            let mut cache = LineCache::<<iced::Renderer as text::Renderer>::Paragraph>::default();
+            let col = if w.is_wrapping() { 0 } else { 2 };
+            assert_eq!(g.scroll.x, if w.is_wrapping() { 0.0 } else { 8.0 });
+            assert_eq!(
+                pane.vertical_target(&mut cache, &g, None, 1).0,
+                Position::new(4, col)
+            );
+            let point = Point::new(g.origin_x + 8.0, g.line_y(4) + 1.0);
+            assert_eq!(pane.position_at(&mut cache, &g, point), Position::new(4, 1));
+        }
     }
 
     #[test]

@@ -20,8 +20,8 @@
 //! text_pane(&buffer, &style).wrap(&layout) // link_map(..).wrap(..), ...
 //! ```
 //!
-//! Without wrapping (mode [`WrapMode::None`], or columns not known yet)
-//! every line is one row and the layout stores nothing.
+//! A hidden range occupies one row at its first line, even without
+//! wrapping. Without wrapping or hidden ranges, no row table is needed.
 
 use std::ops::Range;
 
@@ -118,6 +118,15 @@ pub fn wrap_line(text: &str, tab_width: usize, columns: usize, mode: WrapMode) -
     rows
 }
 
+/// One pane's part of a shared fold, in real, zero-based line coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fold {
+    /// The full foldable range, excluding context.
+    pub candidate: Range<usize>,
+    /// The part still hidden, or `None` when expanded.
+    pub hidden: Option<Range<usize>>,
+}
+
 /// Visual rows of a buffer (see the module docs). Cheap to query; built
 /// in O(text) by [`WrapLayout::update`].
 #[derive(Debug, Clone, Default)]
@@ -127,8 +136,8 @@ pub struct WrapLayout {
     /// What `prefix` was computed for: buffer revision, line count, tab
     /// width, columns, mode, text address.
     key: Option<(u64, usize, usize, usize, WrapMode, usize)>,
-    /// Rows before each line (`lines + 1` entries) when some line
-    /// wraps; empty when every line is one row.
+    folds: Vec<Fold>,
+    /// Rows before each line (`lines + 1` entries); empty for identity.
     prefix: Vec<u32>,
 }
 
@@ -136,6 +145,7 @@ static IDENTITY: WrapLayout = WrapLayout {
     mode: WrapMode::None,
     columns: 0,
     key: None,
+    folds: Vec::new(),
     prefix: Vec::new(),
 };
 
@@ -180,8 +190,56 @@ impl WrapLayout {
         self.mode != WrapMode::None && self.columns > 0
     }
 
-    /// Recomputes the rows for `buffer` if it, the mode or the columns
-    /// changed. Returns whether the geometry changed.
+    /// Set all candidates in shared index order, including expanded ones.
+    /// Ranges must be sorted and disjoint. Call [`Self::update`] afterwards.
+    pub fn set_folds(&mut self, folds: Vec<Fold>) {
+        if self.folds != folds {
+            self.folds = folds;
+            self.key = None;
+        }
+    }
+
+    /// The candidates in shared index order.
+    pub fn folds(&self) -> &[Fold] {
+        &self.folds
+    }
+
+    /// Whether vertical motion and geometry must use visual rows.
+    pub fn is_projected(&self) -> bool {
+        self.is_wrapping() || !self.prefix.is_empty()
+    }
+
+    pub(crate) fn fold_at(&self, line: usize) -> Option<(usize, &Fold)> {
+        let i = self.folds.partition_point(|f| f.candidate.end <= line);
+        let fold = self.folds.get(i)?;
+        fold.candidate.contains(&line).then_some((i, fold))
+    }
+
+    /// The folded range containing `line`, including its placeholder line.
+    pub fn hidden_range(&self, line: usize) -> Option<&Range<usize>> {
+        self.fold_at(line)?
+            .1
+            .hidden
+            .as_ref()
+            .filter(|h| h.contains(&line))
+    }
+
+    /// Iterate real text lines without walking the contents of folds.
+    pub(crate) fn text_lines(&self, mut lines: Range<usize>) -> impl Iterator<Item = usize> {
+        std::iter::from_fn(move || {
+            loop {
+                let line = lines.next()?;
+                if let Some(hidden) = self.hidden_range(line) {
+                    lines.start = hidden.end;
+                } else {
+                    return Some(line);
+                }
+            }
+        })
+    }
+
+    /// Recompute rows after changes to the buffer, folds or wrap settings.
+    /// Returns whether the geometry changed.
     pub fn update(&mut self, buffer: &Buffer) -> bool {
         let key = (
             buffer.revision(),
@@ -194,20 +252,37 @@ impl WrapLayout {
         if self.key == Some(key) {
             return false;
         }
-        let old_wrapping = !self.prefix.is_empty();
+        let was_projected = !self.prefix.is_empty();
         self.key = Some(key);
         self.prefix.clear();
-        if !self.is_wrapping() {
-            return old_wrapping;
+        let wrapping = self.is_wrapping();
+        let mut hidden = self
+            .folds
+            .iter()
+            .filter_map(|f| f.hidden.as_ref())
+            .peekable();
+        if !wrapping && hidden.peek().is_none() {
+            return was_projected;
         }
         let tab = buffer.tab_width();
         let mut total = 0u32;
         let mut prefix = Vec::with_capacity(buffer.line_count() + 2);
-        let mut wraps = false;
-        for line in buffer.lines() {
+        let mut projected = false;
+        for (i, line) in buffer.lines().iter().enumerate() {
             prefix.push(total);
-            let rows = wrap_line(line, tab, self.columns, self.mode).len() as u32;
-            wraps |= rows > 1;
+            if hidden.peek().is_some_and(|h| h.end <= i) {
+                hidden.next();
+            }
+            let rows = if let Some(h) = hidden.peek().filter(|h| h.contains(&i)) {
+                // Charge the bar to the first line. The inverse lookup then
+                // skips all zero-height lines at the next row boundary.
+                u32::from(i == h.start)
+            } else if wrapping {
+                wrap_line(line, tab, self.columns, self.mode).len() as u32
+            } else {
+                1
+            };
+            projected |= rows != 1;
             total += rows;
         }
         if buffer.line_count() == 0 {
@@ -215,7 +290,7 @@ impl WrapLayout {
             total = 1;
         }
         prefix.push(total);
-        if wraps {
+        if projected {
             self.prefix = prefix;
         }
         true
@@ -261,6 +336,8 @@ impl WrapLayout {
     /// Top of `line` in content pixels (`line == line_count` gives the
     /// end of the text).
     pub fn y_for_line(&self, line: usize, line_height: f32) -> f32 {
+        // A scroll anchor inside a newly collapsed range follows the bar.
+        let line = self.hidden_range(line).map_or(line, |h| h.start);
         self.rows_before(line) as f32 * line_height
     }
 
@@ -318,7 +395,7 @@ impl WrapLayout {
     }
 }
 
-/// `layout` if it wraps, else the identity layout.
+/// The supplied layout, or the identity layout when absent.
 pub(crate) fn or_identity(layout: Option<&WrapLayout>) -> &WrapLayout {
     layout.unwrap_or(WrapLayout::identity())
 }
@@ -428,6 +505,49 @@ mod tests {
         assert_eq!(w.visible_lines(0.0, 100.0, 20.0, 0), 0..1);
         assert_eq!(w.content_height(10, 20.0, 5), 300.0);
         assert_eq!(w.line_at_y(30.0, 20.0, 10), (1, 0.5));
+    }
+
+    #[test]
+    fn folds_project_real_lines_with_and_without_wrapping() {
+        let b = Buffer::from_text("aaaa\nb\nc\nd\ne\nffff\ng\nh\ni");
+        let mut w = WrapLayout::default();
+        let folds = vec![
+            Fold {
+                candidate: 0..5,
+                hidden: Some(1..4),
+            },
+            Fold {
+                candidate: 6..9,
+                hidden: Some(6..9),
+            },
+        ];
+        w.set_folds(folds.clone());
+        assert!(w.update(&b));
+        assert!(w.is_projected());
+        assert!(!w.is_wrapping());
+        assert_eq!(w.total_rows(9), 5);
+        assert_eq!(w.line_at_row(1), (1, 0));
+        assert_eq!(w.y_for_line(3, 10.0), 10.0);
+        assert_eq!(w.line_at_y(25.0, 10.0, 9), (4, 0.5));
+        assert_eq!(w.visible_lines(15.0, 20.0, 10.0, 9), 1..6);
+        assert_eq!(w.content_height(9, 10.0, 2), 70.0);
+        assert_eq!(w.line_at_row(5), (9, 0));
+        w.set_folds(folds);
+        assert!(!w.update(&b));
+
+        w.set_mode(WrapMode::Char);
+        w.set_columns(2);
+        assert!(w.update(&b));
+        assert_eq!(w.total_rows(9), 7);
+        assert_eq!(w.line_at_row(1), (0, 1));
+        assert_eq!(w.line_at_row(2), (1, 0));
+        assert_eq!(w.line_at_row(5), (5, 1));
+        assert_eq!(w.line_at_row(6), (6, 0));
+
+        w.set_folds(vec![]);
+        assert!(w.update(&b));
+        assert_eq!(w.total_rows(9), 11);
+        assert_eq!(w.line_at_row(5), (4, 0));
     }
 
     #[test]
