@@ -981,7 +981,12 @@ impl<'a, Message> TextPane<'a, Message> {
         let mac_edit_shortcut = modifiers.macos_command()
             && modifiers == keyboard::Modifiers::COMMAND
             && matches!(key.to_latin(physical_key), Some('a' | 'c' | 'x' | 'v'));
-        if modifiers.alt() || (modifiers.logo() && !mac_edit_shortcut) {
+        // Let the layout produce text with Option or Option+Shift before
+        // the application handles shortcuts such as Alt+1.
+        let mac_option_text = cfg!(target_os = "macos")
+            && !modifiers.control()
+            && matches!(key, keyboard::Key::Character(_));
+        if (modifiers.alt() && !mac_option_text) || (modifiers.logo() && !mac_edit_shortcut) {
             return;
         }
         let editable = !self.buffer.is_read_only();
@@ -1979,6 +1984,10 @@ mod tests {
 
     fn letter(c: char, modifiers: keyboard::Modifiers, text: Option<&str>) -> Event {
         let code = match c {
+            '1' => key::Code::Digit1,
+            '2' => key::Code::Digit2,
+            '3' => key::Code::Digit3,
+            '4' => key::Code::Digit4,
             'a' => key::Code::KeyA,
             'c' => key::Code::KeyC,
             'f' => key::Code::KeyF,
@@ -2275,15 +2284,77 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_option_text_takes_priority_over_tab_shortcuts() {
+        use keyboard::Modifiers;
+        let renderer = renderer();
+        let mut buffer = Buffer::from_text("");
+        let mut clipboard = clipboard();
+        let before_clipboard = clipboard.clone();
+        for (digit, modifiers, symbol) in [
+            ('1', Modifiers::ALT, '|'),
+            ('2', Modifiers::ALT, '@'),
+            ('3', Modifiers::ALT, '#'),
+            ('4', Modifiers::ALT | Modifiers::SHIFT, '¢'),
+        ] {
+            let (captured, actions) = send(
+                &mut buffer,
+                &mut clipboard,
+                &renderer,
+                letter(digit, modifiers, Some(&symbol.to_string())),
+                true,
+                true,
+            );
+            assert!(captured, "{modifiers:?}+{digit}");
+            assert_eq!(actions, vec![Action::Edit(EditAction::Insert(symbol))]);
+        }
+        assert_eq!(buffer.lines(), &["|@#¢"]);
+        assert_eq!(clipboard, before_clipboard);
+    }
+
+    #[test]
+    fn alt_shortcuts_fall_through_without_editable_text_input() {
+        use keyboard::Modifiers;
+        let renderer = renderer();
+        let alt = Modifiers::ALT;
+        for (event, focused, read_only) in [
+            (letter('2', alt, Some("@")), false, false),
+            (letter('2', alt, Some("@")), true, true),
+            (letter('2', alt, None), true, false),
+            (letter('2', alt, Some("\u{1}")), true, false),
+            (named(key::Named::ArrowDown, alt), true, false),
+            (
+                named(key::Named::ArrowLeft, alt | Modifiers::SHIFT),
+                true,
+                false,
+            ),
+        ] {
+            let mut buffer = selected_buffer();
+            buffer.set_read_only(read_only);
+            let before = snapshot(&buffer);
+            let mut clipboard = clipboard();
+            let before_clipboard = clipboard.clone();
+            let (captured, actions) =
+                send(&mut buffer, &mut clipboard, &renderer, event, focused, true);
+            assert!(!captured);
+            assert!(actions.is_empty());
+            assert_eq!(snapshot(&buffer), before);
+            assert_eq!(clipboard, before_clipboard);
+        }
+    }
+
     #[test]
     fn unsupported_modifiers_leave_events_and_state_untouched() {
         let renderer = renderer();
         let mut modifiers = vec![
-            keyboard::Modifiers::ALT,
-            keyboard::Modifiers::ALT | keyboard::Modifiers::COMMAND,
+            keyboard::Modifiers::ALT | keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::ALT | keyboard::Modifiers::LOGO,
         ];
         if !cfg!(target_os = "macos") {
             modifiers.extend([
+                keyboard::Modifiers::ALT,
+                keyboard::Modifiers::ALT | keyboard::Modifiers::SHIFT,
                 keyboard::Modifiers::LOGO,
                 keyboard::Modifiers::LOGO | keyboard::Modifiers::CTRL,
             ]);

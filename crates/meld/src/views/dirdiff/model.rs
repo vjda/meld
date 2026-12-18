@@ -386,13 +386,27 @@ impl Tree {
 pub struct Selection {
     pub pane: usize,
     pub cursor: Option<NodeId>,
+    /// An extra cell for comparison only. File operations use the focused pane.
+    pub partner: Option<(usize, NodeId)>,
     anchor: Option<NodeId>,
     selected: HashSet<NodeId>,
 }
 
 impl Selection {
-    pub fn is_selected(&self, id: NodeId) -> bool {
-        self.selected.contains(&id)
+    pub fn is_selected(&self, pane: usize, id: NodeId) -> bool {
+        (pane == self.pane && self.selected.contains(&id)) || self.partner == Some((pane, id))
+    }
+
+    /// Move to another pane, optionally keeping one cell for a comparison.
+    pub fn select_cell(&mut self, pane: usize, id: NodeId, pair: bool) {
+        let partner = if pair && pane != self.pane && self.len() == 1 {
+            self.selected.iter().next().map(|&row| (self.pane, row))
+        } else {
+            None
+        };
+        self.set(id);
+        self.pane = pane;
+        self.partner = partner;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -407,11 +421,12 @@ impl Selection {
         self.selected.clear();
         self.cursor = None;
         self.anchor = None;
+        self.partner = None;
     }
 
     /// Selects one row and puts the cursor on it.
     pub fn set(&mut self, id: NodeId) {
-        self.selected.clear();
+        self.clear();
         self.selected.insert(id);
         self.cursor = Some(id);
         self.anchor = Some(id);
@@ -422,6 +437,7 @@ impl Selection {
         let Some(&id) = rows.get(index) else {
             return;
         };
+        self.partner = None;
         if shift {
             let anchor = self
                 .anchor
@@ -475,6 +491,7 @@ impl Selection {
     }
 
     pub fn select_all(&mut self, rows: &[NodeId]) {
+        self.partner = None;
         self.selected = rows.iter().copied().collect();
         if self.cursor.is_none() {
             self.cursor = rows.first().copied();
@@ -494,6 +511,9 @@ impl Selection {
     pub fn retain_visible(&mut self, rows: &[NodeId], previous: &[NodeId]) {
         let shown: HashSet<NodeId> = rows.iter().copied().collect();
         self.selected.retain(|r| shown.contains(r));
+        if self.selected.is_empty() || self.partner.is_some_and(|(_, id)| !shown.contains(&id)) {
+            self.partner = None;
+        }
         if let Some(cursor) = self.cursor
             && !shown.contains(&cursor)
         {

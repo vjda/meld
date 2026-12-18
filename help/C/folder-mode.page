@@ -44,17 +44,26 @@ The main parts of a folder comparison are the trees showing the folders
 you're comparing. You can easily <link xref="#folder-navigation">move
 around</link> these comparisons to find changes that you're interested
 in. When you select a file or folder, more detailed information is
-given in the status bar at the bottom of the window. Pressing
-<key>Enter</key> on a selected file, or double-clicking any file in the
-tree will open a side-by-side <link xref="file-mode">file
-comparison</link> of the files in a new tab, but this will only work
-properly if they're text files!
+given in the status bar at the bottom of the window.
 </p>
 
 <p>
-In a two-folder comparison, right-click a row that contains a subfolder in
-both panes. Choose <gui>Compare Subfolders</gui>. Meld opens the two subfolders
-in a new tab and leaves the original comparison unchanged.
+Select a file and press <key>Enter</key> or choose <gui>Compare Selected</gui>.
+<app>Meld</app> opens a <link xref="file-mode">file comparison</link> in a new tab.
+You can also double-click a file.
+</p>
+
+<p>
+To compare two files or two subfolders with different names, click the first item.
+Hold <key>Ctrl</key> (<key>Command</key> on macOS) and click the second item in another pane.
+Press <key>Enter</key> or choose <gui>Compare Selected</gui>.
+The items appear in pane order, regardless of which item you clicked first.
+</p>
+
+<p>
+In a two- or three-folder comparison, select a subfolder that exists in every pane.
+Press <key>Enter</key> or choose <gui>Compare Selected</gui> to compare the subfolders in a new tab.
+To expand or collapse a folder instead, double-click it or click its arrow.
 </p>
 
 <p>
