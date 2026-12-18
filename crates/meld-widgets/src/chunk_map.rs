@@ -221,7 +221,7 @@ impl<'a, Message> ChunkMap<'a, Message> {
         let rows = wrap.unwrapped_row(lines);
         let offset = self.source_offset(rows, height);
         let pos = ((y + offset) / SOURCE_LINE).clamp(0.0, rows as f32);
-        let line = wrap.line_at_unwrapped_row((pos.floor() as usize).min(rows - 1));
+        let line = wrap.line_at_unwrapped_row(pos.floor() as usize);
         let lh = self.line_height;
         let y = wrap.y_for_line(line, lh) + pos.fract() * wrap.line_height(line, lh);
         let max = (self.upper() - self.viewport_height).max(0.0);
@@ -694,6 +694,27 @@ mod tests {
                 assert_eq!(map.source_position(80.0, 105), 6.0);
             }
         }
+    }
+
+    #[test]
+    fn folded_source_map_end_click_reaches_the_end_of_a_wrapped_line() {
+        let mut lines = vec![String::new(); 904];
+        lines[903] = "x".repeat(120);
+        let buffer = Buffer::new(lines);
+        let mut wrap = folded(&buffer, 0);
+        wrap.set_mode(crate::WrapMode::Char);
+        wrap.set_columns(10);
+        wrap.update(&buffer);
+        let style = PaneStyle::light();
+        let map = chunk_map::<()>(&[], &style)
+            .lines(904, 16)
+            .wrap(Some(&wrap))
+            .viewport(0.0, 100.0, 10.0)
+            .map_style(MapStyle::CompactSource)
+            .source(&buffer);
+        let end = map.scroll_at(5.0 * SOURCE_LINE, 100.0);
+        assert_eq!(end.fraction, 1.0);
+        assert_eq!(end.scroll_y, 110.0);
     }
 
     #[test]
