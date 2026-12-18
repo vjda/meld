@@ -9,7 +9,7 @@ S4. “poner controles en la vista de editor para poder colapsar/expandir todos�
 S5. Fold the view, not the document. Preserve editing, selection, cursor, undo/redo, merge, maps and synchronized scrolling. Reveal search hits and new changes. Keep navigation accurate.
 
 ## Tasks
-- T1 | S1–S2 | workers: settings and synchronized fold model | in progress | commits pending
+- T1 | S1–S2 | workers: settings and synchronized fold model | in progress | settings 7ad1fba (118 lines, medium, not due: under_budget; 71 config and 28 preferences tests passed); model pending
 - T2 | S3,S5 | worker: project editor rows and interactions | pending | commit pending
 - T3 | S1–S5 | worker: connect tabs, commands, maps, search, editing and documentation | pending | commit pending
 

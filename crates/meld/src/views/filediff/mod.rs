@@ -44,6 +44,7 @@ mod dialogs;
 mod edits;
 mod files;
 mod find;
+mod folds;
 mod io;
 mod ops;
 mod style;
